@@ -41,7 +41,7 @@ import {
   TransferTarget,
 } from '../types';
 
-const toVaultKey = (chainId: number, vaultAddress: string): string => {
+export const toVaultKey = (chainId: number, vaultAddress: string): string => {
   if (isSolanaLike(chainId)) return vaultAddress;
   const hex = ethers.getAddress(addressToHexFormat(vaultAddress));
   return isTronLike(chainId) ? evmHexToTronBase58Address(hex) : hex;

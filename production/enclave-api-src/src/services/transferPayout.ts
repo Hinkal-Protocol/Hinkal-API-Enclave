@@ -15,20 +15,26 @@ import {
   isSolanaLike,
   isTronLike,
   Logger,
+  normalizeAddress,
   ReceiveVaultSettlement,
+  ScheduledTransactionStatus,
   THROWN_ERROR_MESSAGES,
 } from '@hinkal/common';
 import { getERC20Token } from '@hinkal/erc20-registry';
 import { UpdateQuery } from 'mongoose';
 import { TransferPayoutModel } from '../models/TransferPayoutSchema';
-import { DEPLOYMENT_MODE, MONGO_DUPLICATE_KEY_ERROR } from '../constants';
+import { TransferRefundModel } from '../models/TransferRefundSchema';
+import { DEPLOYMENT_MODE, FAILED_PAYOUT_STATUSES, MONGO_DUPLICATE_KEY_ERROR } from '../constants';
 import { createPendingPrivateSendVolume } from '../utils/pendingPrivateSendVolume';
 import { getDepositAndWithdrawFeeStructure } from '../utils/depositAndWithdrawHelpers';
 import {
   DepositAndWithdrawRecipient,
+  PayoutOutcome,
   ReceiveVaultBinding,
   TransferBridge,
+  TransferBridgeProvider,
   TransferPayout,
+  TransferPayoutBridge,
   TransferPayoutStatus,
 } from '../types';
 import { hinkalInitializerService } from './hinkalInitializerService';
@@ -40,6 +46,7 @@ import {
   dispatchTronWithdrawForOrder,
 } from './dispatchWithdrawForOrder';
 import { loadBinding } from './receiveVaultBinding';
+import { resolveDepositAndWithdrawScheduleStatus } from './resolveDepositAndWithdrawScheduleStatus';
 
 type TransferPayoutOrder = DepositAndWithdrawOrderBase & Pick<ReceiveVaultBinding, 'keyId' | 'partnerFeeBps'>;
 
@@ -50,7 +57,7 @@ type PayoutRequest = {
   variableRate: bigint;
 };
 
-type DispatchedPayout = { order: TransferPayoutOrder; scheduleId: string };
+type DispatchedPayout = { order: TransferPayoutOrder; scheduleId: string; bridge?: TransferPayoutBridge };
 
 // Note a bridge spends, and the fee and recipients it is dispatched with.
 type BridgeCost = { gross: bigint; feeStructure: FeeStructure; recipients: DepositAndWithdrawRecipient[] };
@@ -181,7 +188,15 @@ const bridgePayout = async (
     recipients: cost.recipients,
     ...feeFields({ ...cost.feeStructure, flatFee }),
   };
-  return { order, scheduleId: await dispatchBridgeQuoteForOrder(hinkal, order, quote) };
+  // Picked as dispatchBridgeQuoteForOrder picks it.
+  const [lifi] = quote.lifiRecipients ?? [];
+  const bridge: TransferPayoutBridge = lifi
+    ? {
+        provider: TransferBridgeProvider.Lifi,
+        temporaryWallet: normalizeAddress(base.chainId, lifi.temporarySubAccount.ethAddress),
+      }
+    : { provider: TransferBridgeProvider.NearIntents, depositAddress: quote.nearLegs?.[0]?.depositAddress };
+  return { order, scheduleId: await dispatchBridgeQuoteForOrder(hinkal, order, quote), bridge };
 };
 
 const transferBridgeOf = ({
@@ -225,14 +240,16 @@ const withdrawToRecipient = async (
       addressEqual(chainId, bridge.destinationTokenAddress, settlement.tokenAddress)
     );
 
-  const { order, scheduleId } = await hinkalInitializerService.withHinkalForAddress(
-    creatorAddress,
-    chainId,
-    (hinkal) => (needsBridge ? bridgePayout(hinkal, request, bridge) : withdrawPayout(hinkal, request)),
+  const {
+    order,
+    scheduleId,
+    bridge: usedBridge,
+  } = await hinkalInitializerService.withHinkalForAddress(creatorAddress, chainId, (hinkal) =>
+    needsBridge ? bridgePayout(hinkal, request, bridge) : withdrawPayout(hinkal, request),
   );
   await updatePayout(
     { chainId, settleTxHash, status: TransferPayoutStatus.Processing },
-    { $set: { status: TransferPayoutStatus.WithdrawScheduled, scheduleId } },
+    { $set: { status: TransferPayoutStatus.WithdrawScheduled, scheduleId, ...(usedBridge && { bridge: usedBridge }) } },
   );
   await createPendingPrivateSendVolume(order, scheduleId).catch((err) =>
     Logger.error(`[transfer-settle] failed to track partner volume for ${payoutKey(chainId, settleTxHash)}:`, err),
@@ -261,7 +278,11 @@ const payOut = (
     );
 
 // The caller only names the tx: vault, token and amount come from the chain, the recipient from the sealed binding.
-export const handleTransferSettle = async (chainId: number, settleTxHash: string): Promise<void> => {
+export const handleTransferSettle = async (
+  chainId: number,
+  settleTxHash: string,
+  payerTxHashes: string[],
+): Promise<void> => {
   const settlement = await getReceiveVaultSettlement(chainId, settleTxHash);
   if (!settlement) return;
   const binding = await loadBinding(chainId, settlement.vaultAddress);
@@ -272,11 +293,24 @@ export const handleTransferSettle = async (chainId: number, settleTxHash: string
     return;
   }
 
+  const vaultAddress = normalizeAddress(chainId, settlement.vaultAddress);
+  const tokenAddress = normalizeAddress(chainId, settlement.tokenAddress);
+  // The keeper names every payment the vault ever got in this token; earlier settles and refunds already took some.
+  const [payouts, refunds] = await Promise.all([
+    TransferPayoutModel.find({ chainId, vaultAddress, tokenAddress }, { payerTxHashes: 1 }).lean(),
+    TransferRefundModel.find({ chainId, vaultAddress, tokenAddress }, { payerTxHashes: 1 }).lean(),
+  ]);
+  const swept = new Set([...payouts, ...refunds].flatMap((row) => row.payerTxHashes));
+
   try {
     await TransferPayoutModel.create({
       chainId,
       settleTxHash,
       status: TransferPayoutStatus.Processing,
+      vaultAddress,
+      creatorAddress: binding.creatorAddress,
+      tokenAddress,
+      payerTxHashes: payerTxHashes.filter((txHash) => !swept.has(txHash)),
       deploymentMode: DEPLOYMENT_MODE,
     });
   } catch (err) {
@@ -286,4 +320,25 @@ export const handleTransferSettle = async (chainId: number, settleTxHash: string
 
   // Not awaited: merkle sync and proving outlast the HTTP call.
   payOut(chainId, settleTxHash, binding, settlement);
+};
+
+// A scheduled payout is only paid once its tx is mined; an unreadable schedule reads as still processing.
+export const resolvePayoutOutcome = async ({
+  status,
+  scheduleId,
+  error,
+  bridge,
+}: TransferPayout): Promise<PayoutOutcome> => {
+  if (bridge?.refunded) return { state: 'refunded', refundTxHash: bridge.refundTxHash };
+  if (status === TransferPayoutStatus.Failed) return { state: 'failed', error: error ?? 'Payout failed' };
+  if (status !== TransferPayoutStatus.WithdrawScheduled || !scheduleId) return { state: 'processing' };
+
+  const transactions = (await resolveDepositAndWithdrawScheduleStatus(scheduleId)) ?? [];
+  if (transactions.some((tx) => FAILED_PAYOUT_STATUSES.has(tx.status))) {
+    return { state: 'failed', error: 'Scheduled payout failed' };
+  }
+  const payoutTxHash = transactions.find(({ txHash }) => txHash)?.txHash ?? undefined;
+  const isDone =
+    transactions.length > 0 && transactions.every((tx) => tx.status === ScheduledTransactionStatus.COMPLETED);
+  return isDone && payoutTxHash ? { state: 'paid-out', payoutTxHash } : { state: 'processing', payoutTxHash };
 };

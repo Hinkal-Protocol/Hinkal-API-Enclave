@@ -82,6 +82,7 @@ export type RecoverStuckBalanceParams = {
   vaultAddress?: string;
   ref?: string;
   attribution: ReferralAttribution;
+  transferCreatorAddress?: string; // set on refunds to refundTo: a bridge refund marks this creator's bounced payout
 };
 
 export type StuckSourceAmount = StuckSourceDetails & { tokenAddress: string; amount: bigint };

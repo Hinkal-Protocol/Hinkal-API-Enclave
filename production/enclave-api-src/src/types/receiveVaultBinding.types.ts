@@ -1,4 +1,5 @@
-import { ReceiveVaultNetwork, ReceiveVaultRecord } from '@hinkal/common';
+import { ReceiveVaultBlockedFund, ReceiveVaultNetwork, ReceiveVaultRecord } from '@hinkal/common';
+import { VaultArrival } from '@hinkal/backend-common';
 import type { ReferralAttribution } from './partner.types';
 
 // Stored in henclave's vault record, every field encrypted on its own. creatorAddress (whose account pays out),
@@ -65,12 +66,77 @@ export enum TransferPayoutStatus {
   Failed = 'failed',
 }
 
+export enum TransferBridgeProvider {
+  Lifi = 'lifi',
+  NearIntents = 'near-intents',
+}
+
+// The bridge a payout went through, so the refund of a bounce can find its payout.
+export interface TransferPayoutBridge {
+  provider: TransferBridgeProvider;
+  temporaryWallet?: string; // LI.FI: a bounce comes back to this wallet
+  depositAddress?: string; // NEAR Intents: every bounce lands in one account, so its status says which bounced
+  refunded?: boolean;
+  refundTxHash?: string;
+}
+
+// LI.FI's status of a bridge by its source tx. DONE with REFUNDED means the funds went back, not to the recipient.
+export type LifiBridgeStatus = {
+  status: 'NOT_FOUND' | 'INVALID' | 'PENDING' | 'DONE' | 'FAILED';
+  substatus?: string;
+};
+
+// Addresses are stored normalized (normalizeAddress), so the status route can match them.
 export interface TransferPayout {
   chainId: number;
   settleTxHash: string;
   status: TransferPayoutStatus;
+  vaultAddress: string;
+  creatorAddress: string;
+  tokenAddress: string;
+  payerTxHashes: string[]; // the payments this settle swept, none already swept by an earlier one
   scheduleId?: string;
+  bridge?: TransferPayoutBridge;
   error?: string;
   deploymentMode?: string;
   createdAt: Date;
 }
+
+// Where a payout stands once its schedule is read.
+export type PayoutOutcome =
+  | { state: 'processing'; payoutTxHash?: string }
+  | { state: 'paid-out'; payoutTxHash: string }
+  | { state: 'refunded'; refundTxHash?: string } // the bridge bounced and the bounce went to refundTo
+  | { state: 'failed'; error: string };
+
+export enum TransferRefundKind {
+  Vault = 'vault',
+  Utxo = 'utxo',
+}
+
+// A refund to refundTo and the payments it returned: from the address, or from the notes of failed payouts.
+export interface TransferRefund {
+  chainId: number;
+  creatorAddress: string;
+  tokenAddress: string;
+  kind: TransferRefundKind;
+  refundTxHashes: string[];
+  vaultAddress?: string;
+  payerTxHashes: string[];
+  createdAt: Date;
+}
+
+// What a refund that just went out returned: a vault refund one tx from one address, a note refund its txs.
+export type TransferRefundRecord =
+  | { kind: TransferRefundKind.Vault; vaultAddress: string; refundTxHash: string }
+  | { kind: TransferRefundKind.Utxo; refundTxHashes: string[] };
+
+export type ChainVaultArrival = VaultArrival & { chainId: number };
+
+// Everything the status route matches a payment against.
+export type TransferPaymentSources = {
+  payouts: TransferPayout[];
+  outcomes: Map<string, PayoutOutcome>;
+  refunds: TransferRefund[];
+  blockedFunds: ReceiveVaultBlockedFund[];
+};

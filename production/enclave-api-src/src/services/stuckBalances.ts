@@ -1,22 +1,28 @@
 import {
   addressEqual,
+  API_ERROR_MESSAGES,
+  buildReceiveVaultRecoverWithFee,
   getErrorMessage,
   getReceiveVaultCanonicalChainId,
+  getReceiveVaultRecoverFeeStructure,
   Hinkal,
-  hinkalReceiveVaultRecover,
   HttpError,
+  isReceiveVaultDeployed,
   isValidAddressForChain,
   Logger,
   normalizeAddress,
   ReceiveVaultBlockedFund,
   receiveVaultChainsForNetwork,
   ReceiveVaultNetwork,
+  recoverStuckBridgeBalance,
   THROWN_ERROR_MESSAGES,
   toJsonSafe,
   TokenBalance,
 } from '@hinkal/common';
 import { getERC20Token } from '@hinkal/erc20-registry';
+import { executeReceiveVaultRecoverWithFee } from '../utils/receiveVaultHenclaveCalls';
 import { trackReceiveVaultRecovery } from '../utils/trackReceiveVaultRecovery';
+import { recordBridgeRefund, recordTransferRefund } from './transferRefund';
 import { hinkalInitializerService } from './hinkalInitializerService';
 import { partnerCreatorAddress } from './receiveVaultBinding';
 import {
@@ -28,10 +34,12 @@ import {
   RecoverStuckBalanceResult,
   ReferralAttribution,
   RefundToRecoverResult,
+  SentRecoveryResult,
   StuckBalance,
   StuckBalanceKind,
   StuckBalanceSource,
   StuckSourceAmount,
+  TransferRefundKind,
 } from '../types';
 
 export const sumByToken = (balances: TokenBalance[]): Map<string, bigint> => {
@@ -55,6 +63,7 @@ export const recoverStuckBridgeBalances = async (
   chainId: number,
   tokenAddress: string,
   recipientAddress: string,
+  transferCreatorAddress?: string,
 ) => {
   const balances = (await hinkal.getStuckBridgeBalances([chainId])).filter(({ token }) =>
     addressEqual(chainId, token.erc20TokenAddress, tokenAddress),
@@ -65,8 +74,9 @@ export const recoverStuckBridgeBalances = async (
   await balances.reduce(async (previous, balance) => {
     await previous;
     try {
-      await hinkal.recoverStuckBridgeBalance(balance, recipientAddress);
+      const txHash = await recoverStuckBridgeBalance(hinkal, balance, recipientAddress);
       recoveredAmount += balance.balance;
+      if (transferCreatorAddress) recordBridgeRefund(transferCreatorAddress, chainId, balance, txHash);
     } catch (error) {
       errors.push(getErrorMessage(error));
     }
@@ -109,9 +119,9 @@ const recoverStuckUtxo = async ({
   tokenAddress,
   recipientAddress,
   ref,
-}: RecoverStuckBalanceParams): Promise<RecoverStuckBalanceResult> => {
+}: RecoverStuckBalanceParams): Promise<{ txHashes: string[] }> => {
   const token = getERC20Token(tokenAddress, chainId);
-  if (!token) throw new HttpError(400, `Token ${tokenAddress} not found on chain ${chainId}`);
+  if (!token) throw new HttpError(400, API_ERROR_MESSAGES.TOKEN_NOT_FOUND);
   return { txHashes: await hinkal.withdrawStuckUtxos(token, recipientAddress, ref) };
 };
 
@@ -120,14 +130,16 @@ const recoverStuckBridge = async ({
   chainId,
   tokenAddress,
   recipientAddress,
-}: RecoverStuckBalanceParams): Promise<RecoverStuckBalanceResult> => {
+  transferCreatorAddress,
+}: RecoverStuckBalanceParams): Promise<SentRecoveryResult> => {
   const { foundCount, recoveredCount, recoveredAmount, errors } = await recoverStuckBridgeBalances(
     hinkal,
     chainId,
     tokenAddress,
     recipientAddress,
+    transferCreatorAddress,
   );
-  if (!foundCount) throw new HttpError(400, 'No stuck bridge balance found for this token');
+  if (!foundCount) throw new HttpError(400, API_ERROR_MESSAGES.NO_STUCK_BRIDGE_BALANCE);
   if (!recoveredCount) throw new HttpError(500, errors[0]);
   return { recoveredCount, recoveredAmount: recoveredAmount.toString(), failedCount: errors.length, errors };
 };
@@ -306,10 +318,59 @@ export const getRefundToStuckBalances = async (
   return sumChainBalances(scans.flat());
 };
 
+// The relayer sends recoverWithFee and keeps the fee, priced in the vault's own token; returns the tx hash.
+export const recoverVaultFundWithFee = async (
+  hinkal: Hinkal<unknown>,
+  { record, token, amount }: ReceiveVaultBlockedFund,
+  refundTo: string,
+  creatorAddress: string,
+): Promise<string> => {
+  const { chainId, erc20TokenAddress } = token;
+  const { flatFee } = await getReceiveVaultRecoverFeeStructure(
+    chainId,
+    erc20TokenAddress,
+    refundTo,
+    await isReceiveVaultDeployed(chainId, record.vaultAddress),
+  );
+  if (amount <= flatFee) throw new Error(THROWN_ERROR_MESSAGES.INSUFFICIENT_BALANCE_TO_COVER_FEE);
+  const call = await buildReceiveVaultRecoverWithFee(
+    hinkal.userKeys,
+    record,
+    chainId,
+    erc20TokenAddress,
+    refundTo,
+    flatFee,
+  );
+  const txHash = await executeReceiveVaultRecoverWithFee(call);
+  recordTransferRefund(chainId, creatorAddress, erc20TokenAddress, {
+    kind: TransferRefundKind.Vault,
+    vaultAddress: record.vaultAddress,
+    refundTxHash: txHash,
+  });
+  return txHash;
+};
+
+// An API-key address's stuck notes go to refundTo, recorded for the status route.
+export const refundStuckUtxos = async (
+  hinkal: Hinkal<unknown>,
+  creatorAddress: string,
+  chainId: number,
+  tokenAddress: string,
+  refundTo: string,
+): Promise<{ txHashes: string[] }> => {
+  const result = await recoverStuckUtxo({ hinkal, chainId, tokenAddress, recipientAddress: refundTo, attribution: {} });
+  recordTransferRefund(chainId, creatorAddress, tokenAddress, {
+    kind: TransferRefundKind.Utxo,
+    refundTxHashes: result.txHashes,
+  });
+  return result;
+};
+
 // Only the requested kind is scanned, so another kind's scan failing cannot block it. Vault funds need one tx per
 // vault; notes and bridge bounces recover in one call per token.
 const recoverCreatorToRefundTo = async (
   hinkal: Hinkal<unknown>,
+  creatorAddress: string,
   chainId: number,
   tokenAddress: string,
   kind: StuckBalanceKind,
@@ -319,11 +380,10 @@ const recoverCreatorToRefundTo = async (
     const { blockedFunds } = await hinkal.getReceiveVaultAccount();
     return blockedFunds
       .filter(({ token }) => token.chainId === chainId && addressEqual(chainId, token.erc20TokenAddress, tokenAddress))
-      .reduce<Promise<RefundToRecoverResult[]>>(async (previous, { record }) => {
+      .reduce<Promise<RefundToRecoverResult[]>>(async (previous, fund) => {
         const results = await previous;
-        // refundTo sends the tx, not the creator: on Solana and Tron the sender is part of it.
-        const result = await hinkalReceiveVaultRecover(hinkal, record, tokenAddress, chainId, refundTo, true, refundTo)
-          .then((txData): RefundToRecoverResult => ({ txData: toJsonSafe(txData) as ReceiveVaultTxData }))
+        const result = await recoverVaultFundWithFee(hinkal, fund, refundTo, creatorAddress)
+          .then((txHash): RefundToRecoverResult => ({ txHashes: [txHash] }))
           .catch((error): RefundToRecoverResult => ({ error: getErrorMessage(error) }));
         return [...results, result];
       }, Promise.resolve([]));
@@ -337,16 +397,22 @@ const recoverCreatorToRefundTo = async (
     !balances.some(({ token, balance }) => balance > 0n && addressEqual(chainId, token.erc20TokenAddress, tokenAddress))
   )
     return [];
-  return [
-    await recoverStuckBalance(
-      { hinkal, chainId, tokenAddress, recipientAddress: refundTo, attribution: {} },
-      kind,
-    ).catch((error): RefundToRecoverResult => ({ error: getErrorMessage(error) })),
-  ];
+  const recovery =
+    kind === StuckBalanceKind.Utxo
+      ? refundStuckUtxos(hinkal, creatorAddress, chainId, tokenAddress, refundTo)
+      : recoverStuckBridge({
+          hinkal,
+          chainId,
+          tokenAddress,
+          recipientAddress: refundTo,
+          attribution: {},
+          transferCreatorAddress: creatorAddress,
+        });
+  return [await recovery.catch((error): RefundToRecoverResult => ({ error: getErrorMessage(error) }))];
 };
 
-// One token and kind on one chain, from every one of the partner's addresses that refund to refundTo. Notes and
-// bridge bounces are sent by us; vault funds come back as txData for the refundTo wallet to send.
+// One token and kind on one chain, from every one of the partner's addresses that refund to refundTo. We send
+// every recovery: vault funds through recoverWithFee, so the refundTo wallet sends nothing.
 export const recoverRefundToStuckBalance = async (
   refundTo: string,
   keyId: string,
@@ -355,11 +421,12 @@ export const recoverRefundToStuckBalance = async (
   kind: StuckBalanceKind,
 ): Promise<RefundToRecoverResult[]> => {
   const network = getRefundToNetworks(refundTo).find((entry) => receiveVaultChainsForNetwork(entry).includes(chainId));
-  if (!network) throw new HttpError(400, `refundTo has no transfer addresses on chain ${chainId}`);
+  if (!network) throw new HttpError(400, API_ERROR_MESSAGES.NO_TRANSFER_ADDRESSES_FOR_REFUND_TO);
 
+  const creatorAddress = partnerCreatorAddress(network, keyId, refundTo);
   return hinkalInitializerService
-    .withHinkalForAddress(partnerCreatorAddress(network, keyId, refundTo), chainId, (hinkal) =>
-      recoverCreatorToRefundTo(hinkal, chainId, tokenAddress, kind, refundTo),
+    .withHinkalForAddress(creatorAddress, chainId, (hinkal) =>
+      recoverCreatorToRefundTo(hinkal, creatorAddress, chainId, tokenAddress, kind, refundTo),
     )
     .catch((error): RefundToRecoverResult[] => [{ error: getErrorMessage(error) }]);
 };

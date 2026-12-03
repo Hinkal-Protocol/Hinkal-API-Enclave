@@ -1,12 +1,28 @@
 import mongoose, { Schema } from 'mongoose';
-import { TransferPayout, TransferPayoutStatus } from '../types';
+import { TransferBridgeProvider, TransferPayout, TransferPayoutBridge, TransferPayoutStatus } from '../types';
+
+const TransferPayoutBridgeSchema = new Schema<TransferPayoutBridge>(
+  {
+    provider: { type: String, enum: Object.values(TransferBridgeProvider), required: true },
+    temporaryWallet: { type: String },
+    depositAddress: { type: String },
+    refunded: { type: Boolean },
+    refundTxHash: { type: String },
+  },
+  { _id: false },
+);
 
 const TransferPayoutSchema = new Schema<TransferPayout>(
   {
     chainId: { type: Number, required: true },
     settleTxHash: { type: String, required: true },
     status: { type: String, enum: Object.values(TransferPayoutStatus), required: true },
+    vaultAddress: { type: String, required: true },
+    creatorAddress: { type: String, required: true },
+    tokenAddress: { type: String, required: true },
+    payerTxHashes: { type: [String], default: [] },
     scheduleId: { type: String },
+    bridge: { type: TransferPayoutBridgeSchema },
     error: { type: String },
     deploymentMode: { type: String },
   },
@@ -15,5 +31,8 @@ const TransferPayoutSchema = new Schema<TransferPayout>(
 
 // Unique: inserting the row claims the payout, so a settle is never withdrawn twice.
 TransferPayoutSchema.index({ chainId: 1, settleTxHash: 1 }, { unique: true });
+TransferPayoutSchema.index({ vaultAddress: 1 });
+TransferPayoutSchema.index({ creatorAddress: 1, chainId: 1, tokenAddress: 1 });
+TransferPayoutSchema.index({ 'bridge.temporaryWallet': 1 }, { sparse: true });
 
 export const TransferPayoutModel = mongoose.model<TransferPayout>('TransferPayout', TransferPayoutSchema);

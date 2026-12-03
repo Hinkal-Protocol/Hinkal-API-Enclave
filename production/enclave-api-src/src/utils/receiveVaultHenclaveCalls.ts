@@ -19,6 +19,16 @@ export const executeReceiveVaultRecoverWithFee = async ({
   return response.message;
 };
 
+// henclave only moves expiry earlier; returns the expiry now in force, in unix seconds.
+export const expireReceiveVault = async (vaultAddress: string, expiresAt: number): Promise<number> => {
+  const path = API_CONFIG.ROUTES.expireReceiveVault;
+  const body = { vaultAddress, expiresAt };
+  const response = await httpClient.post<{ status: string; expiresAt: number }>(`${ENCLAVE_URL}${path}`, body, {
+    headers: buildInternalHmacAuthHeaders(RELAYER_COMMUNICATION_KEY, path, body),
+  });
+  return response.expiresAt;
+};
+
 // henclave lists API-key vaults the keeper found funds in after since, with those chains.
 export const loadRecentlyAttemptedVaults = async (since: Date): Promise<RecentlyAttemptedVault[]> => {
   const path = API_CONFIG.ROUTES.listRecentlyAttemptedReceiveVaults;

@@ -1,21 +1,16 @@
 import {
-  buildReceiveVaultRecoverWithFee,
   getErrorMessage,
   getReceiveVaultCanonicalChainId,
-  getReceiveVaultRecoverFeeStructure,
   Hinkal,
-  isReceiveVaultDeployed,
   Logger,
   ReceiveVaultBlockedFund,
-  ReceiveVaultBlockReason,
 } from '@hinkal/common';
-import { getERC20Token } from '@hinkal/erc20-registry';
 import { VAULT_REFUND_LISTEN_MS, VAULT_REFUND_SWEEP_INTERVAL_MS } from '../constants';
 import { RecentlyAttemptedVault, RefundCreator, StuckBalanceKind } from '../types';
-import { executeReceiveVaultRecoverWithFee, loadRecentlyAttemptedVaults } from '../utils/receiveVaultHenclaveCalls';
+import { loadRecentlyAttemptedVaults } from '../utils/receiveVaultHenclaveCalls';
 import { hinkalInitializerService } from './hinkalInitializerService';
 import { loadBinding } from './receiveVaultBinding';
-import { getStuckBalances, recoverStuckBalance } from './stuckBalances';
+import { getStuckBalances, recoverStuckBalance, recoverVaultFundWithFee, refundStuckUtxos } from './stuckBalances';
 
 // Refunds an API-key address's stuck funds to its refundTo: notes and bridge bounces through the same recovery
 // a wallet owner uses, vault funds through recoverWithFee (the relayer submits it and keeps the fee). Only
@@ -105,9 +100,20 @@ class VaultRefundService {
         this.currentStuck.set(key, String(amount));
         if (this.previousStuck.get(key) !== String(amount)) return;
       }
-      await recoverStuckBalance(
-        { hinkal, chainId, tokenAddress, recipientAddress: refundTo, attribution: {} },
-        kind,
+      await (
+        kind === StuckBalanceKind.Utxo
+          ? refundStuckUtxos(hinkal, creatorAddress, chainId, tokenAddress, refundTo)
+          : recoverStuckBalance(
+              {
+                hinkal,
+                chainId,
+                tokenAddress,
+                recipientAddress: refundTo,
+                attribution: {},
+                transferCreatorAddress: creatorAddress,
+              },
+              kind,
+            )
       ).catch((err) =>
         Logger.error(
           `[VaultRefundService] ${kind} refund of ${tokenAddress} for ${creatorAddress} on ${chainId} failed:`,
@@ -119,49 +125,29 @@ class VaultRefundService {
     if (!sources.some(({ kind }) => kind === StuckBalanceKind.Vault)) return;
     const { blockedFunds } = await hinkal.getReceiveVaultAccount();
     await blockedFunds
-      // Flagged senders and tokens outside the registry are left for manual handling.
-      .filter(
-        ({ token, reason }) =>
-          token.chainId === chainId &&
-          reason !== ReceiveVaultBlockReason.RiskySender &&
-          getERC20Token(token.erc20TokenAddress, chainId),
-      )
+      .filter(({ token }) => token.chainId === chainId)
       .reduce(async (previous, fund) => {
         await previous;
-        await this.refundFund(hinkal, fund, refundTo);
+        await this.refundFund(hinkal, fund, refundTo, creatorAddress);
       }, Promise.resolve());
   }
 
   private async refundFund(
     hinkal: Hinkal<unknown>,
-    { record, token, amount }: ReceiveVaultBlockedFund,
+    fund: ReceiveVaultBlockedFund,
     refundTo: string,
+    creatorAddress: string,
   ) {
-    const { chainId, erc20TokenAddress } = token;
+    const { record, token } = fund;
     try {
       // Priced in the token itself; a token with no price throws and waits for the next sweep.
-      const { flatFee } = await getReceiveVaultRecoverFeeStructure(
-        chainId,
-        erc20TokenAddress,
-        refundTo,
-        await isReceiveVaultDeployed(chainId, record.vaultAddress),
-      );
-      if (amount <= flatFee) return;
-      const call = await buildReceiveVaultRecoverWithFee(
-        hinkal.userKeys,
-        record,
-        chainId,
-        erc20TokenAddress,
-        refundTo,
-        flatFee,
-      );
-      const txHash = await executeReceiveVaultRecoverWithFee(call);
+      const txHash = await recoverVaultFundWithFee(hinkal, fund, refundTo, creatorAddress);
       Logger.log(
-        `[VaultRefundService] refunded ${erc20TokenAddress} from ${record.vaultAddress} on ${chainId}: ${txHash}`,
+        `[VaultRefundService] refunded ${token.erc20TokenAddress} from ${record.vaultAddress} on ${token.chainId}: ${txHash}`,
       );
     } catch (err) {
       Logger.error(
-        `[VaultRefundService] refund of ${erc20TokenAddress} from ${record.vaultAddress} on ${chainId} failed:`,
+        `[VaultRefundService] refund of ${token.erc20TokenAddress} from ${record.vaultAddress} on ${token.chainId} failed:`,
         getErrorMessage(err),
       );
     }

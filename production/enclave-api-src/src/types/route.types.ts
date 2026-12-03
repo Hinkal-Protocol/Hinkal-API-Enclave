@@ -227,6 +227,45 @@ export type PartnerTransferAddressResponse =
     }
   | FailedResponse;
 
+export type CloseTransferAddressRequest = {
+  networkType: ReceiveVaultNetwork;
+  address: string;
+  expiresAt?: number; // unix seconds; omitted closes now
+};
+
+export type CloseTransferAddressResponse = { success: true; expiresAt: number } | FailedResponse;
+
+export enum TransferPaymentStatus {
+  Processing = 'processing', // arrived, not paid out yet
+  PaidOut = 'paid-out',
+  Refunded = 'refunded',
+  Stuck = 'stuck', // in the address or a failed payout, waiting for a refund
+}
+
+// Why a payment is stuck: a failed payout or screening refunds on its own, a closed address usually does, an unsupported token needs manual handling.
+export enum TransferStuckReason {
+  PayoutFailed = 'payout-failed',
+  AddressClosed = 'address-closed',
+  FailedScreening = 'failed-screening',
+  TokenNotSupported = 'token-not-supported',
+}
+
+// One payment into a transfer address.
+export type TransferPayment = {
+  chainId: number;
+  tokenAddress: string;
+  amount: string;
+  payerTxHash: string;
+  payoutTxHash?: string; // only on paid-out
+  refundTxHash?: string; // only on refunded
+  status: TransferPaymentStatus;
+  reason?: TransferStuckReason; // only on stuck
+};
+
+export type TransferPayments = { payments: TransferPayment[] };
+
+export type TransferAddressStatusResponse = ({ success: true } & TransferPayments) | FailedResponse;
+
 export type ReceiveVaultBlockedFundResponse = {
   record: ReceiveVaultAccountEntry;
   token: ERC20Token;
@@ -298,25 +337,22 @@ export type RecoverStuckBalanceRequest = RecoverStuckBridgeBalanceRequest & {
   ref?: string;
 };
 
-export type RecoverStuckBalanceResult =
+// A recovery we send ourselves: notes give tx hashes, bridge bounces give counts.
+export type SentRecoveryResult =
   | { txHashes: string[] }
-  | { recoveredCount: number; recoveredAmount: string; failedCount: number; errors: string[] }
-  | { txData: ReceiveVaultTxData };
+  | { recoveredCount: number; recoveredAmount: string; failedCount: number; errors: string[] };
+
+export type RecoverStuckBalanceResult = SentRecoveryResult | { txData: ReceiveVaultTxData };
 
 export type RecoverStuckBalanceResponse = ({ success: true } & RecoverStuckBalanceResult) | FailedResponse;
 
-// Signed by the refundTo wallet; nonce is a UUID used once, timestamp is in ms.
-export type RefundToRecoverFields = {
+export type RefundToRecoverRequest = {
   refundTo: string;
   chainId: number;
   tokenAddress: string;
   kind: StuckBalanceKind;
-  nonce: string;
-  timestamp: number;
 };
 
-export type RefundToRecoverRequest = RefundToRecoverFields & { signature: string };
-
-export type RefundToRecoverResult = RecoverStuckBalanceResult | { error: string };
+export type RefundToRecoverResult = SentRecoveryResult | { error: string };
 
 export type RefundToRecoverResponse = { success: true; results: RefundToRecoverResult[] } | FailedResponse;

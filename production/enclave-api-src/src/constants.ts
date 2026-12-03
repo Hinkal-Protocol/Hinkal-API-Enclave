@@ -65,6 +65,7 @@ export const UTXO_SERVER_PORT = Number(process.env.UTXO_SERVER_PORT ?? 7000);
 export const UTXO_SYNC_TIMEOUT_MS = 5 * 60 * 1000;
 // The keeper saw funds in an API-key address this recently: it is checked for anything to refund.
 export const VAULT_REFUND_LISTEN_MS = 60 * 60 * 1000;
+export const LIFI_STATUS_URL = 'https://li.quest/v1/status';
 export const VAULT_REFUND_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
 export const FAILED_PAYOUT_STATUSES = new Set<ScheduledTransactionStatus>([
   ScheduledTransactionStatus.FAILED,
@@ -78,6 +79,13 @@ export const FINISHED_PAYOUT_STATUSES = new Set<ScheduledTransactionStatus>([
 export const PARTNER_KEY_MARKER = 'hk_';
 export const PARTNER_KEY_CACHE_TTL_MS = 60 * 1000;
 export const PARTNER_KEY_CACHE_MAX_ENTRIES = 5000;
+export const TRANSFER_ADDRESS_STATUS_LIMITER = {
+  windowMs: 60 * 1000,
+  limit: 30,
+  message: { success: false, error: 'Too many status requests, try again later' },
+  standardHeaders: true,
+  legacyHeaders: false,
+};
 export const DATA_SERVER_INTERNAL_TIMEOUT_MS = 5000;
 export const DATA_SERVER_REFERRAL_TX_TIMEOUT_MS = 4 * 60 * 1000;
 export const SCHEDULE_ID_PATTERN = /^[0-9a-f]{24}$/;

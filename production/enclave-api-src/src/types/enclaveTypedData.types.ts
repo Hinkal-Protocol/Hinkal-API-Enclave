@@ -17,8 +17,7 @@ export type EnclaveTypedDataPrimaryType =
   | 'RecoverStuckBalance'
   | 'ReceiveVaultRecover'
   | 'TransferAddress'
-  | 'TransferAddressBridge'
-  | 'RefundToRecover';
+  | 'TransferAddressBridge';
 
 export type EnclaveTypedDataPayload = {
   domain: TypedDataDomain;

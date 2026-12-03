@@ -1,4 +1,5 @@
 import { Request, Response, Router } from 'express';
+import { rateLimit } from 'express-rate-limit';
 import {
   addressToHexFormat,
   ENCLAVE_TRANSACT_VARIABLE_RATE,
@@ -10,28 +11,41 @@ import {
   receiveVaultChainsForNetwork,
   ReceiveVaultNetwork,
 } from '@hinkal/common';
+import { TRANSFER_ADDRESS_STATUS_LIMITER } from '../constants';
+import { getRequestAttribution, partnerKeyMiddleware, requirePartnerKeyMiddleware } from '../middleware';
 import {
-  getRequestAttribution,
-  partnerKeyMiddleware,
-  requirePartnerKeyMiddleware,
-  verifyRefundToRecoverSignatureMiddleware,
-} from '../middleware';
-import { createTransferAddress, partnerCreatorAddress, resolveTransferTarget } from '../services/receiveVaultBinding';
+  createTransferAddress,
+  loadBinding,
+  partnerCreatorAddress,
+  resolveTransferTarget,
+  toVaultKey,
+} from '../services/receiveVaultBinding';
 import { getRefundToNetworks, getRefundToStuckBalances, recoverRefundToStuckBalance } from '../services/stuckBalances';
+import { getTransferPayments } from '../services/transferAddressStatus';
 import {
+  CloseTransferAddressRequest,
+  CloseTransferAddressResponse,
   PartnerTransferAddressRequest,
   PartnerTransferAddressResponse,
   RefundToRecoverRequest,
   RefundToRecoverResponse,
   RefundToStuckBalancesResponse,
+  StuckBalanceKind,
+  TransferAddressStatusResponse,
 } from '../types';
 import { invalidAddressMessage } from '../utils/queryGuards';
+import { expireReceiveVault } from '../utils/receiveVaultHenclaveCalls';
 import { resolveRefVariableRate } from '../utils/referralWhitelist';
 import { resolveRouteError } from '../utils/routeError';
 
 // Transfer addresses for partners: a secret API key stands in for the wallet signature, since an API-key
 // address belongs to a fresh account with no owner to sign.
 const router = Router();
+
+const transferAddressStatusLimiter = rateLimit({
+  ...TRANSFER_ADDRESS_STATUS_LIMITER,
+  keyGenerator: (_req, res) => getRequestAttribution(res, undefined).keyId ?? '',
+});
 
 router.post(
   '/partner/transfer-address',
@@ -90,6 +104,88 @@ router.post(
   },
 );
 
+// Closes the partner's own address early, now or at expiresAt: a payment landing after it is left for refundTo.
+router.post(
+  '/partner/transfer-address/close',
+  partnerKeyMiddleware,
+  requirePartnerKeyMiddleware,
+  async (
+    req: Request<object, CloseTransferAddressResponse, CloseTransferAddressRequest>,
+    res: Response<CloseTransferAddressResponse>,
+  ) => {
+    try {
+      const { networkType, address, expiresAt = Math.floor(Date.now() / 1000) } = req.body;
+      if (!Object.values(ReceiveVaultNetwork).includes(networkType)) {
+        res.status(400).json({ success: false, error: `Unknown network ${networkType}` });
+        return;
+      }
+      const chainId = getReceiveVaultCanonicalChainId(networkType);
+      if (!isValidAddressForChain(chainId, address)) {
+        res.status(400).json({ success: false, error: invalidAddressMessage('address', chainId) });
+        return;
+      }
+      if (!Number.isInteger(expiresAt) || expiresAt <= 0) {
+        res.status(400).json({ success: false, error: 'expiresAt must be unix seconds' });
+        return;
+      }
+
+      const { keyId } = getRequestAttribution(res, undefined);
+      if (!keyId) throw new Error('partner keyId missing after requirePartnerKeyMiddleware');
+      // Another key's address reads as missing, so a partner cannot probe for others' addresses.
+      const binding = await loadBinding(chainId, address);
+      if (binding?.keyId !== keyId) {
+        res.status(404).json({ success: false, error: 'Transfer address not found' });
+        return;
+      }
+
+      res
+        .status(200)
+        .json({ success: true, expiresAt: await expireReceiveVault(toVaultKey(chainId, address), expiresAt) });
+    } catch (error) {
+      Logger.error('[/partner/transfer-address/close] error:', error);
+      const { status, message } = resolveRouteError(error);
+      res.status(status).json({ success: false, error: message });
+    }
+  },
+);
+
+// Every payment into the partner's own address: token, chain, amount, payer tx, Hinkal's payout or refund tx, status.
+router.get(
+  '/partner/transfer-address/status',
+  partnerKeyMiddleware,
+  requirePartnerKeyMiddleware,
+  transferAddressStatusLimiter,
+  async (req: Request<object, TransferAddressStatusResponse>, res: Response<TransferAddressStatusResponse>) => {
+    try {
+      const { networkType, address } = req.query;
+      if (!Object.values(ReceiveVaultNetwork).includes(networkType as ReceiveVaultNetwork)) {
+        res.status(400).json({ success: false, error: `Unknown network ${networkType}` });
+        return;
+      }
+      const network = networkType as ReceiveVaultNetwork;
+      const chainId = getReceiveVaultCanonicalChainId(network);
+      if (!isValidAddressForChain(chainId, address)) {
+        res.status(400).json({ success: false, error: invalidAddressMessage('address', chainId) });
+        return;
+      }
+
+      const { keyId } = getRequestAttribution(res, undefined);
+      if (!keyId) throw new Error('partner keyId missing after requirePartnerKeyMiddleware');
+      const binding = await loadBinding(chainId, address);
+      if (binding?.keyId !== keyId) {
+        res.status(404).json({ success: false, error: 'Transfer address not found' });
+        return;
+      }
+
+      res.status(200).json({ success: true, ...(await getTransferPayments(network, address, binding.creatorAddress)) });
+    } catch (error) {
+      Logger.error('[/partner/transfer-address/status] error:', error);
+      const { status, message } = resolveRouteError(error);
+      res.status(status).json({ success: false, error: message });
+    }
+  },
+);
+
 // What is stuck for refundTo, summed over the partner's own addresses that refund to it.
 router.get(
   '/partner/transfer-address/stuck-balances',
@@ -113,19 +209,31 @@ router.get(
   },
 );
 
-// Recovers one token and kind to refundTo, signed by the refundTo wallet. Vault funds come back as txData
-// for that wallet to send.
+// Recovers one token and kind to refundTo. The API key is enough: funds only ever go to refundTo, and we send
+// every recovery, vault funds through recoverWithFee.
 router.post(
   '/partner/transfer-address/recover',
   partnerKeyMiddleware,
   requirePartnerKeyMiddleware,
-  verifyRefundToRecoverSignatureMiddleware,
   async (
     req: Request<object, RefundToRecoverResponse, RefundToRecoverRequest>,
     res: Response<RefundToRecoverResponse>,
   ) => {
     try {
       const { refundTo, chainId, tokenAddress, kind } = req.body;
+      if (
+        typeof refundTo !== 'string' ||
+        typeof tokenAddress !== 'string' ||
+        !Number.isInteger(chainId) ||
+        !Object.values(StuckBalanceKind).includes(kind)
+      ) {
+        res.status(400).json({ success: false, error: 'Missing or invalid fields' });
+        return;
+      }
+      if (!isValidAddressForChain(chainId, refundTo)) {
+        res.status(400).json({ success: false, error: invalidAddressMessage('refundTo', chainId) });
+        return;
+      }
       const { keyId } = getRequestAttribution(res, undefined);
       if (!keyId) throw new Error('partner keyId missing after requirePartnerKeyMiddleware');
 

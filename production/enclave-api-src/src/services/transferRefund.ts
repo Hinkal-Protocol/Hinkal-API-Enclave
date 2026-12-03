@@ -1,0 +1,172 @@
+import mongoose from 'mongoose';
+import {
+  getErrorMessage,
+  getOneClickStatus,
+  httpClient,
+  Logger,
+  normalizeAddress,
+  StuckBridgeBalance,
+  waitForTransactionConfirmation,
+} from '@hinkal/common';
+import { VaultArrivalModel } from '@hinkal/backend-common';
+import { LIFI_STATUS_URL } from '../constants';
+import { TransferPayoutModel } from '../models/TransferPayoutSchema';
+import { TransferRefundModel } from '../models/TransferRefundSchema';
+import {
+  LifiBridgeStatus,
+  TransferBridgeProvider,
+  TransferPayoutStatus,
+  TransferRefundKind,
+  TransferRefundRecord,
+} from '../types';
+import { resolvePayoutOutcome } from './transferPayout';
+
+// A vault refund returns every payment of the token no settle or earlier refund took.
+const recordVaultRefund = async (
+  chainId: number,
+  creatorAddress: string,
+  vaultAddress: string,
+  tokenAddress: string,
+  refundTxHash: string,
+) => {
+  const [arrivals, payouts, refunds] = await Promise.all([
+    VaultArrivalModel.find({ chainId, vaultAddress, tokenAddress }, { payerTxHash: 1 }).lean(),
+    TransferPayoutModel.find({ chainId, vaultAddress, tokenAddress }, { payerTxHashes: 1 }).lean(),
+    TransferRefundModel.find({ chainId, vaultAddress, tokenAddress }, { payerTxHashes: 1 }).lean(),
+  ]);
+  const handled = new Set([...payouts, ...refunds].flatMap(({ payerTxHashes }) => payerTxHashes));
+  const payerTxHashes = arrivals.map(({ payerTxHash }) => payerTxHash).filter((txHash) => !handled.has(txHash));
+
+  await TransferRefundModel.create({
+    chainId,
+    creatorAddress,
+    tokenAddress,
+    kind: TransferRefundKind.Vault,
+    refundTxHashes: [refundTxHash],
+    vaultAddress,
+    payerTxHashes: [...new Set(payerTxHashes)],
+  });
+};
+
+// A note refund takes every stuck note of the token, so it returns the payments of every failed payout not refunded yet.
+const recordUtxoRefund = async (
+  chainId: number,
+  creatorAddress: string,
+  tokenAddress: string,
+  refundTxHashes: string[],
+) => {
+  const [payouts, refunds] = await Promise.all([
+    TransferPayoutModel.find({
+      chainId,
+      creatorAddress,
+      tokenAddress,
+      status: mongoose.trusted({ $in: [TransferPayoutStatus.Failed, TransferPayoutStatus.WithdrawScheduled] }),
+    }).lean(),
+    TransferRefundModel.find({ chainId, creatorAddress, tokenAddress }, { payerTxHashes: 1 }).lean(),
+  ]);
+  const refunded = new Set(refunds.flatMap(({ payerTxHashes }) => payerTxHashes));
+  const outcomes = await Promise.all(
+    payouts
+      .filter(({ payerTxHashes }) => payerTxHashes.some((txHash) => !refunded.has(txHash)))
+      .map(async (payout) => ({ payerTxHashes: payout.payerTxHashes, outcome: await resolvePayoutOutcome(payout) })),
+  );
+
+  await TransferRefundModel.create({
+    chainId,
+    creatorAddress,
+    tokenAddress,
+    kind: TransferRefundKind.Utxo,
+    refundTxHashes,
+    payerTxHashes: outcomes
+      .filter(({ outcome }) => outcome.state === 'failed')
+      .flatMap(({ payerTxHashes }) => payerTxHashes),
+  });
+};
+
+// Only for the status route: a refund that went out is never undone by failing to record it. Callers don't await
+// it, so waiting for the refund to confirm never slows a route; a refund that reverts is not recorded.
+export const recordTransferRefund = async (
+  chainId: number,
+  creatorAddress: string,
+  tokenAddress: string,
+  record: TransferRefundRecord,
+): Promise<void> => {
+  const token = normalizeAddress(chainId, tokenAddress);
+  const refundTxHashes = record.kind === TransferRefundKind.Vault ? [record.refundTxHash] : record.refundTxHashes;
+  try {
+    await Promise.all(refundTxHashes.map((txHash) => waitForTransactionConfirmation(chainId, txHash)));
+    await (record.kind === TransferRefundKind.Vault
+      ? recordVaultRefund(
+          chainId,
+          creatorAddress,
+          normalizeAddress(chainId, record.vaultAddress),
+          token,
+          record.refundTxHash,
+        )
+      : recordUtxoRefund(chainId, creatorAddress, token, record.refundTxHashes));
+  } catch (err) {
+    Logger.error(
+      `[transfer-refund] could not record ${record.kind} refund for ${creatorAddress}:`,
+      getErrorMessage(err),
+    );
+  }
+};
+
+// A bridge bounce sent to refundTo marks the payout it came from, once the bridge confirms it bounced: a LI.FI bounce
+// is found by the temporary wallet it came back to; NEAR bounces of the account all land in one place, so NEAR is
+// asked which of its payouts bounced.
+export const recordBridgeRefund = async (
+  creatorAddress: string,
+  chainId: number,
+  balance: StuckBridgeBalance,
+  refundTxHash: string | undefined,
+): Promise<void> => {
+  const refunded = { 'bridge.refunded': true, ...(refundTxHash && { 'bridge.refundTxHash': refundTxHash }) };
+  const notRefunded = mongoose.trusted({ $ne: true });
+  try {
+    if ('ethAddress' in balance) {
+      const payout = await TransferPayoutModel.findOne({
+        chainId,
+        'bridge.temporaryWallet': normalizeAddress(chainId, balance.ethAddress),
+        'bridge.refunded': notRefunded,
+      }).lean();
+      if (!payout) return;
+      const outcome = await resolvePayoutOutcome(payout);
+      if (outcome.state !== 'paid-out') return;
+      // What a delivered bridge left in its wallet is dust, not a bounce.
+      const { status, substatus } = await httpClient.get<LifiBridgeStatus>(
+        `${LIFI_STATUS_URL}?txHash=${outcome.payoutTxHash}`,
+      );
+      if (status === 'FAILED' || substatus === 'REFUNDED')
+        await TransferPayoutModel.updateOne({ chainId, settleTxHash: payout.settleTxHash }, { $set: refunded });
+      return;
+    }
+    const payouts = await TransferPayoutModel.find({
+      chainId,
+      creatorAddress,
+      tokenAddress: normalizeAddress(chainId, balance.token.erc20TokenAddress),
+      'bridge.provider': TransferBridgeProvider.NearIntents,
+      'bridge.refunded': notRefunded,
+    }).lean();
+    const bounced = await Promise.all(
+      payouts.map(async ({ settleTxHash, bridge }) => {
+        if (!bridge?.depositAddress) return undefined;
+        try {
+          const { status } = await getOneClickStatus(bridge.depositAddress);
+          return status === 'REFUNDED' ? settleTxHash : undefined;
+        } catch (err) {
+          Logger.error(`[transfer-refund] NEAR status of ${bridge.depositAddress} failed:`, getErrorMessage(err));
+          return undefined;
+        }
+      }),
+    );
+    const settleTxHashes = bounced.filter((txHash): txHash is string => !!txHash);
+    if (settleTxHashes.length)
+      await TransferPayoutModel.updateMany(
+        { chainId, settleTxHash: mongoose.trusted({ $in: settleTxHashes }) },
+        { $set: refunded },
+      );
+  } catch (err) {
+    Logger.error(`[transfer-refund] could not record bridge refund for ${creatorAddress}:`, getErrorMessage(err));
+  }
+};
