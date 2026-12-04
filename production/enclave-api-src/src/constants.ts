@@ -1,4 +1,10 @@
-import { API_CONFIG, ReceiveVaultNetwork, requireEnv, ScheduledTransactionStatus } from '@hinkal/common';
+import {
+  API_CONFIG,
+  ReceiveVaultNetwork,
+  ReceiveVaultRecoverWithFeeCall,
+  requireEnv,
+  ScheduledTransactionStatus,
+} from '@hinkal/common';
 import type { CryptoMode } from './types';
 
 export const PORT = requireEnv('PORT');
@@ -54,7 +60,7 @@ export const ENCLAVE_UTXO_PRIVATE_KEY = requireEnvWhenKms('ENCLAVE_UTXO_PRIVATE_
 export const DATA_SERVER_SERVICE_KEY = process.env.DATA_SERVER_SERVICE_KEY ?? '';
 export const TRANSFER_SETTLE_COMMUNICATION_KEY = requireEnv('TRANSFER_SETTLE_COMMUNICATION_KEY');
 export const RELAYER_COMMUNICATION_KEY = requireEnv('RELAYER_COMMUNICATION_KEY');
-export const RECOVER_WITH_FEE_ROUTES: Record<ReceiveVaultNetwork, string> = {
+export const RECOVER_WITH_FEE_ROUTES: Record<ReceiveVaultRecoverWithFeeCall['network'], string> = {
   [ReceiveVaultNetwork.Evm]: API_CONFIG.ROUTES.executeReceiveVaultRecoverWithFeeEvm,
   [ReceiveVaultNetwork.Tron]: API_CONFIG.ROUTES.executeReceiveVaultRecoverWithFeeTron,
   [ReceiveVaultNetwork.Solana]: API_CONFIG.ROUTES.executeReceiveVaultRecoverWithFeeSolana,
