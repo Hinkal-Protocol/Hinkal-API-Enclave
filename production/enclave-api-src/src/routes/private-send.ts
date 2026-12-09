@@ -35,8 +35,7 @@ router.post(
     req: Request<object, DepositAndWithdrawResponse, DepositAndWithdrawRequest>,
     res: Response<DepositAndWithdrawResponse>,
   ) => {
-    const { chainId, tokenAddress, recipients, feeToken, txCompletionTime, ref } =
-      req.body as DepositAndWithdrawRequest;
+    const { chainId, tokenAddress, recipients, txCompletionTime, ref } = req.body as DepositAndWithdrawRequest;
     const address = res.locals.address as string;
 
     if (!chainId || !tokenAddress || !recipients?.length) {
@@ -72,13 +71,7 @@ router.post(
       const totalRecipientAmount = recipientAmounts.reduce((sum, a) => sum + a, 0n);
       const orderId = crypto.randomUUID();
 
-      const feeStructurePromise = getDepositAndWithdrawFeeStructure(
-        chainId,
-        feeToken ?? token.erc20TokenAddress,
-        token,
-        recipients,
-        variableRate,
-      );
+      const feeStructurePromise = getDepositAndWithdrawFeeStructure(chainId, token, recipients, variableRate);
       feeStructurePromise.catch(() => undefined);
 
       const { serializedTx, txData, utxoAmounts } = await hinkalInitializerService.withHinkalForAddress(

@@ -18,6 +18,7 @@ import { TransferRefundModel } from '../models/TransferRefundSchema';
 import {
   ChainVaultArrival,
   PayoutOutcome,
+  TransferAddressPayout,
   TransferPayment,
   TransferPayments,
   TransferPaymentSources,
@@ -26,8 +27,11 @@ import {
   TransferRefund,
   TransferStuckReason,
 } from '../types';
+import { loadTransferQuote } from '../utils/transferQuoteRecord';
 import { hinkalInitializerService } from './hinkalInitializerService';
+import { toVaultKey } from './receiveVaultBinding';
 import { resolvePayoutOutcome } from './transferPayout';
+import { quoteHoldReason } from './transferQuoteEnforcement';
 
 const STUCK_REASON_BY_BLOCK: Record<ReceiveVaultBlockReason, TransferStuckReason> = {
   [ReceiveVaultBlockReason.Expired]: TransferStuckReason.AddressClosed,
@@ -46,6 +50,10 @@ const rowOf = <Row extends TransferPayout | TransferRefund>(
       addressEqual(chainId, row.tokenAddress, tokenAddress) &&
       row.payerTxHashes.includes(payerTxHash),
   );
+
+// The registry form, as the stuck-balances and recover routes use it.
+const registryTokenAddress = (chainId: number, tokenAddress: string): string =>
+  getERC20Token(tokenAddress, chainId)?.erc20TokenAddress ?? toBase58IfTron(chainId, tokenAddress);
 
 // Only this address, on the given chains, is scanned for what still sits in it.
 const loadVaultBlockedFunds = (
@@ -67,6 +75,7 @@ const paymentOf = (
   arrival: ChainVaultArrival,
   vaultAddress: string,
   { payouts, outcomes, refunds, blockedFunds }: TransferPaymentSources,
+  holdReason?: TransferStuckReason,
 ): Pick<TransferPayment, 'status' | 'payoutTxHash' | 'refundTxHash' | 'reason'> => {
   const { chainId, tokenAddress } = arrival;
   const payout = rowOf(payouts, arrival);
@@ -91,7 +100,11 @@ const paymentOf = (
       addressEqual(chainId, token.erc20TokenAddress, tokenAddress) &&
       addressEqual(chainId, record.vaultAddress, vaultAddress),
   );
-  if (!blocked) return { status: TransferPaymentStatus.Processing };
+  if (!blocked) {
+    return holdReason
+      ? { status: TransferPaymentStatus.Waiting, reason: holdReason }
+      : { status: TransferPaymentStatus.Processing };
+  }
   return { status: TransferPaymentStatus.Stuck, reason: STUCK_REASON_BY_BLOCK[blocked.reason] };
 };
 
@@ -106,27 +119,29 @@ export const getTransferPayments = async (
   const canonicalChainId = getReceiveVaultCanonicalChainId(networkType);
   const vaultAddress = normalizeAddress(canonicalChainId, address);
 
-  const [found, payouts, refunds] = await Promise.all([
+  const [found, payouts, refunds, quote] = await Promise.all([
     VaultArrivalModel.find(
       { chainId: mongoose.trusted({ $in: chainIds }), vaultAddress },
       { _id: 0, chainId: 1, payerTxHash: 1, tokenAddress: 1, amount: 1 },
     ).lean<ChainVaultArrival[]>(),
     TransferPayoutModel.find({ chainId: mongoose.trusted({ $in: chainIds }), vaultAddress }).lean(),
     TransferRefundModel.find({ chainId: mongoose.trusted({ $in: chainIds }), creatorAddress }).lean(),
+    loadTransferQuote(networkType, toVaultKey(canonicalChainId, address)),
   ]);
+  const unaccounted = found.filter(
+    (arrival) =>
+      getERC20Token(arrival.tokenAddress, arrival.chainId) && !rowOf(payouts, arrival) && !rowOf(refunds, arrival),
+  );
   // The vault is only scanned on the chains of payments no payout or refund accounts for.
-  const unaccountedChainIds = [
-    ...new Set(
-      found
-        .filter(
-          (arrival) =>
-            getERC20Token(arrival.tokenAddress, arrival.chainId) &&
-            !rowOf(payouts, arrival) &&
-            !rowOf(refunds, arrival),
-        )
-        .map((arrival) => arrival.chainId),
-    ),
-  ];
+  const unaccountedChainIds = [...new Set(unaccounted.map((arrival) => arrival.chainId))];
+  // What still sits in the address per chain and token, as the keeper weighs it against the quote.
+  const unsettledKey = ({ chainId, tokenAddress }: ChainVaultArrival) =>
+    `${chainId}:${normalizeAddress(chainId, tokenAddress)}`;
+  const unsettled = unaccounted.reduce(
+    (totals, arrival) =>
+      totals.set(unsettledKey(arrival), (totals.get(unsettledKey(arrival)) ?? 0n) + BigInt(arrival.amount)),
+    new Map<string, bigint>(),
+  );
   const [outcomeEntries, blockedFunds] = await Promise.all([
     Promise.all(
       payouts.map(
@@ -141,13 +156,31 @@ export const getTransferPayments = async (
 
   const payments = found.map((arrival) => ({
     chainId: arrival.chainId,
-    // The registry form, as the stuck-balances and recover routes use it.
-    tokenAddress:
-      getERC20Token(arrival.tokenAddress, arrival.chainId)?.erc20TokenAddress ??
-      toBase58IfTron(arrival.chainId, arrival.tokenAddress),
+    tokenAddress: registryTokenAddress(arrival.chainId, arrival.tokenAddress),
     amount: arrival.amount,
     payerTxHash: arrival.payerTxHash,
-    ...paymentOf(arrival, vaultAddress, { payouts, outcomes, refunds, blockedFunds }),
+    ...paymentOf(
+      arrival,
+      vaultAddress,
+      { payouts, outcomes, refunds, blockedFunds },
+      quote
+        ? quoteHoldReason(quote, arrival.chainId, arrival.tokenAddress, unsettled.get(unsettledKey(arrival)) ?? 0n)
+        : undefined,
+    ),
   }));
-  return { payments };
+  const paidOut = payouts.flatMap((payout): TransferAddressPayout[] => {
+    const outcome = outcomes.get(payout.settleTxHash);
+    if (outcome?.state !== 'paid-out') return [];
+    return [
+      {
+        chainId: payout.chainId,
+        tokenAddress: registryTokenAddress(payout.chainId, payout.tokenAddress),
+        payoutTxHash: outcome.payoutTxHash,
+        payerTxHashes: payout.payerTxHashes,
+        ...(payout.excessAmount && { excessAmount: payout.excessAmount }),
+        ...(payout.excessRefundTxHashes?.length && { excessRefundTxHashes: payout.excessRefundTxHashes }),
+      },
+    ];
+  });
+  return { payments, payouts: paidOut };
 };

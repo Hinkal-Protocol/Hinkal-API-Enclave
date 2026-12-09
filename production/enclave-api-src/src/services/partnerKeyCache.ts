@@ -1,4 +1,4 @@
-import { PARTNER_PUBLISHABLE_KEY_PREFIX } from '@hinkal/common';
+import { PARTNER_PUBLISHABLE_KEY_PREFIXES } from '@hinkal/common';
 import { hashApiKey, PartnerKeyResolution, PartnerKeyResolveRequest } from '@hinkal/backend-common';
 import { PARTNER_KEY_CACHE_MAX_ENTRIES, PARTNER_KEY_CACHE_TTL_MS } from '../constants';
 import { CachedPartnerKey } from '../types';
@@ -7,8 +7,11 @@ import { resolvePartnerKey } from '../utils/dataServerInternal';
 const cachedKeys = new Map<string, CachedPartnerKey>();
 const pendingLookups = new Map<string, Promise<PartnerKeyResolution | null>>();
 
+export const isPublishableKey = (apiKey: string) =>
+  Object.values(PARTNER_PUBLISHABLE_KEY_PREFIXES).some((prefix) => apiKey.startsWith(prefix));
+
 const toResolveRequest = (apiKey: string): PartnerKeyResolveRequest => {
-  if (apiKey.startsWith(PARTNER_PUBLISHABLE_KEY_PREFIX)) return { publishableKey: apiKey };
+  if (isPublishableKey(apiKey)) return { publishableKey: apiKey };
   return { secretHash: hashApiKey(apiKey) };
 };
 

@@ -17,6 +17,12 @@ import { getErc20TokensForChain } from '@hinkal/erc20-registry';
 import { hinkalInitializerService } from '../services/hinkalInitializerService';
 import { walletSecretsService } from '../services/walletSecretsService';
 
+const getWalletChainId = (walletAddress: string): number => {
+  if (isValidTronAddress(walletAddress)) return currentTronChainId;
+  if (isValidSolanaPublicKey(walletAddress)) return currentSolanaChainId;
+  return chainIds.ethMainnet;
+};
+
 export const fetchPrivateBalances = async (
   organizationId: string,
   userId: string,
@@ -29,10 +35,6 @@ export const fetchPrivateBalances = async (
     chainId === undefined
       ? await walletSecretsService.resolveWalletAddress(organizationId, userId, signerPublicKey, requestWalletAddress)
       : requestWalletAddress;
-  let addressChainId = chainIds.ethMainnet;
-  if (isValidTronAddress(walletAddress)) addressChainId = currentTronChainId;
-  else if (isValidSolanaPublicKey(walletAddress)) addressChainId = currentSolanaChainId;
-
   if (chainId !== undefined) {
     validateWalletAddressForChainId(walletAddress, chainId);
   }
@@ -42,7 +44,7 @@ export const fetchPrivateBalances = async (
     userId,
     signerPublicKey,
     walletAddress,
-    addressChainId,
+    getWalletChainId(walletAddress),
     async (hinkal) => {
       const targetChainIds = chainId !== undefined ? [chainId] : hinkal.getSupportedChains();
 
@@ -59,6 +61,32 @@ export const fetchPrivateBalances = async (
       return privateTokenBalances
         .filter(({ balance }) => balance > 0n)
         .map(({ token, balance }) => ({ token, balance: balance.toString() }));
+    },
+  );
+};
+
+export const fetchStuckBridgeBalances = async (
+  organizationId: string,
+  userId: string,
+  signerPublicKey: string,
+  requestWalletAddress: string,
+) => {
+  const walletAddress = await walletSecretsService.resolveWalletAddress(
+    organizationId,
+    userId,
+    signerPublicKey,
+    requestWalletAddress,
+  );
+
+  return hinkalInitializerService.withHinkalForOrganization(
+    organizationId,
+    userId,
+    signerPublicKey,
+    walletAddress,
+    getWalletChainId(walletAddress),
+    async (hinkal) => {
+      const balances = await hinkal.getStuckBridgeBalances(hinkal.getSupportedChains());
+      return balances.map(({ token, balance }) => ({ token, balance: balance.toString() }));
     },
   );
 };

@@ -32,11 +32,18 @@ import {
   networkRegistry,
   usesNearIntentsBridge,
 } from '@hinkal/common/constants/chains.constants';
-import { isNearBridgeSupportedChain } from '@hinkal/common/constants/bridging.constants';
+import { getBridgeDestinationChains, isNearBridgeSupportedChain } from '@hinkal/common/constants/bridging.constants';
 import { userKeysService } from '../services/userKeysService';
 import { WalletAddresses } from '../models';
 import { MAX_SLIPPAGE_PERCENTAGE } from '../constants/swap.constants';
+import {
+  TRANSFER_QUOTE_DEFAULT_TTL_SECONDS,
+  TRANSFER_QUOTE_MAX_TTL_SECONDS,
+  TRANSFER_QUOTE_MIN_TTL_SECONDS,
+} from '../constants/transferQuote.constants';
 import { SwapRequestBody, ValidatedNearBridgeRequest, ValidatedSwapRequest } from '../types/swap.types';
+import { PrivateSendBridgeRecipient, ValidatedPrivateSendBridgeRequest } from '../types/privateSendBridge.types';
+import { assertAddressForChain } from './queryGuards';
 
 export const confirmBroadcastTransaction = async (chainId: number, txHash: string): Promise<void> => {
   try {
@@ -188,6 +195,19 @@ export const parseSlippagePercentage = (slippagePercentage?: number | string | n
   return parsed;
 };
 
+export const parseQuoteAmount = (amount: unknown): bigint | undefined =>
+  typeof amount === 'string' && /^\d+$/.test(amount) && BigInt(amount) > 0n ? BigInt(amount) : undefined;
+
+export const resolveQuoteExpiry = (expiresAt: unknown): number | undefined => {
+  const now = Math.floor(Date.now() / 1000);
+  if (expiresAt === undefined) return now + TRANSFER_QUOTE_DEFAULT_TTL_SECONDS;
+  return Number.isInteger(expiresAt) &&
+    (expiresAt as number) >= now + TRANSFER_QUOTE_MIN_TTL_SECONDS &&
+    (expiresAt as number) <= now + TRANSFER_QUOTE_MAX_TTL_SECONDS
+    ? (expiresAt as number)
+    : undefined;
+};
+
 export const isNearIntentsBridgeRequest = (sourceChainId: number, destChainId: number): boolean => {
   const touchesNonEvmChain = usesNearIntentsBridge(sourceChainId) || usesNearIntentsBridge(destChainId);
   return touchesNonEvmChain && (destChainId !== sourceChainId || isTronLike(sourceChainId));
@@ -292,14 +312,51 @@ export const resolveAndValidateSwapRequest = (
     );
   }
 
-  if (isCrossChain && !caseInsensitiveEqual(inToken.symbol, outToken.symbol)) {
-    throw new HttpError(400, API_ERROR_MESSAGES.CROSS_CHAIN_SWAP_SAME_TOKEN_ONLY);
-  }
-
   const amountWei = getAmountInWei(inToken, String(amount));
   if (amountWei <= 0n) throw new HttpError(400, API_ERROR_MESSAGES.AMOUNT_NOT_POSITIVE);
 
   const parsedSlippage = parseSlippagePercentage(slippagePercentage);
 
   return { parsedChainId, isCrossChain, inToken, outToken, amountWei, parsedSlippage };
+};
+
+export const resolveAndValidatePrivateSendBridgeRequest = (
+  fromToken: string,
+  toToken: string,
+  chainId: number | string,
+  recipients: PrivateSendBridgeRecipient[],
+  slippagePercentage?: number | string | null,
+  toChainId?: number | string | null,
+): ValidatedPrivateSendBridgeRequest => {
+  const sourceChainId = parseChainId(chainId);
+  const destChainId = toChainId === undefined || toChainId === null ? sourceChainId : parseChainId(toChainId);
+
+  if (
+    !BRIDGE_SUPPORTED_CHAINS.includes(sourceChainId) ||
+    !getBridgeDestinationChains(sourceChainId).includes(destChainId)
+  ) {
+    throw new HttpError(400, `${API_ERROR_MESSAGES.BRIDGE_ROUTE_NOT_SUPPORTED}: ${sourceChainId} -> ${destChainId}`);
+  }
+
+  const sourceToken = resolveToken(fromToken, sourceChainId);
+  const destToken = resolveToken(toToken, destChainId);
+  if (destChainId === sourceChainId && caseInsensitiveEqual(sourceToken.erc20TokenAddress, destToken.erc20TokenAddress))
+    throw new HttpError(400, API_ERROR_MESSAGES.SAME_TOKEN_SWAP);
+
+  const recipientAddresses = recipients.map(({ address }) =>
+    toBase58IfTron(destChainId, assertAddressForChain(address, 'recipients', destChainId)),
+  );
+
+  const amountsWei = recipients.map(({ amount }) => {
+    try {
+      return getAmountInWei(sourceToken, String(amount));
+    } catch {
+      throw new HttpError(400, API_ERROR_MESSAGES.INVALID_AMOUNT);
+    }
+  });
+  if (amountsWei.some((amountWei) => amountWei <= 0n)) throw new HttpError(400, API_ERROR_MESSAGES.AMOUNT_NOT_POSITIVE);
+
+  const parsedSlippage = parseSlippagePercentage(slippagePercentage);
+
+  return { sourceToken, destToken, recipientAddresses, amountsWei, parsedSlippage };
 };

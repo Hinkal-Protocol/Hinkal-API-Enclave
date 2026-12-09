@@ -170,3 +170,45 @@ export const recordBridgeRefund = async (
     Logger.error(`[transfer-refund] could not record bridge refund for ${creatorAddress}:`, getErrorMessage(err));
   }
 };
+
+// Payouts whose excess is in the account now: their payout tx is mined, so the change note exists. Read before the
+// refund is sent, so a payout mined meanwhile is not credited with a refund that did not include its change.
+export const findUnrefundedExcessPayouts = async (
+  chainId: number,
+  creatorAddress: string,
+  tokenAddress: string,
+): Promise<string[]> => {
+  const payouts = await TransferPayoutModel.find({
+    chainId,
+    creatorAddress,
+    tokenAddress: normalizeAddress(chainId, tokenAddress),
+    status: TransferPayoutStatus.WithdrawScheduled,
+    excessAmount: mongoose.trusted({ $exists: true }),
+    excessRefundTxHashes: mongoose.trusted({ $exists: false }),
+  }).lean();
+  const outcomes = await Promise.all(payouts.map((payout) => resolvePayoutOutcome(payout)));
+  return payouts
+    .filter((_, i) => outcomes[i].state === 'paid-out' || outcomes[i].state === 'refunded')
+    .map(({ settleTxHash }) => settleTxHash);
+};
+
+export const recordExcessRefund = async (
+  chainId: number,
+  settleTxHashes: string[],
+  refundTxHashes: string[],
+): Promise<void> => {
+  if (!settleTxHashes.length || !refundTxHashes.length) return;
+  try {
+    const results = await Promise.allSettled(
+      refundTxHashes.map((txHash) => waitForTransactionConfirmation(chainId, txHash)),
+    );
+    const confirmed = refundTxHashes.filter((_, i) => results[i].status === 'fulfilled');
+    if (!confirmed.length) throw new Error('No refund transaction confirmed');
+    await TransferPayoutModel.updateMany(
+      { chainId, settleTxHash: mongoose.trusted({ $in: settleTxHashes }) },
+      { $set: { excessRefundTxHashes: confirmed } },
+    );
+  } catch (err) {
+    Logger.error(`[transfer-refund] could not record excess refund on ${chainId}:`, getErrorMessage(err));
+  }
+};

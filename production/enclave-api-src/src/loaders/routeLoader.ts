@@ -23,11 +23,13 @@ import privateToPrivate from '../routes/waas/waas-private-to-private';
 import privateToPublic from '../routes/waas/waas-private-to-public';
 import publicToPrivate from '../routes/waas/waas-public-to-private';
 import publicToPublic from '../routes/waas/waas-public-to-public';
+import waasPrivateSendBridge from '../routes/waas/waas-private-send-bridge';
 import waasPrivateSwap from '../routes/waas/waas-private-swap';
 import waasEstimateFee from '../routes/waas/waas-estimate-fee';
 import waasWithdrawStuckUtxos from '../routes/waas/withdraw-stuck-utxos';
 import waasRecoverTemporaryWallet from '../routes/waas/waas-recover-temporary-wallet';
 import waasReceiveVault from '../routes/waas/waas-receive-vault';
+import waasRecoverStuckBridgeBalance from '../routes/waas/waas-recover-stuck-bridge-balance';
 import waasScheduledTransaction from '../routes/waas/waas-scheduled-transaction';
 import walletActions from '../routes/waas/wallet-actions';
 import solanaWalletActions from '../routes/waas/waas-solana-wallet-actions';
@@ -84,6 +86,7 @@ export const loadRoutes = (app: Express) => {
   app.use(BASE_URL, wallet);
   app.use(BASE_URL, policy);
   app.use(BASE_URL, publicToPublic);
+  app.use(BASE_URL, waasPrivateSendBridge);
   app.use(BASE_URL, publicToPrivate);
   app.use(BASE_URL, privateToPublic);
   app.use(BASE_URL, privateToPrivate);
@@ -96,5 +99,6 @@ export const loadRoutes = (app: Express) => {
   app.use(BASE_URL, waasWithdrawStuckUtxos);
   app.use(BASE_URL, waasRecoverTemporaryWallet);
   app.use(BASE_URL, waasReceiveVault);
+  app.use(BASE_URL, waasRecoverStuckBridgeBalance);
   app.use(BASE_URL, waasScheduledTransaction);
 };

@@ -60,7 +60,7 @@ describe('WAAS private bridge (integration)', () => {
     expect(text).toMatch(/insufficient/i);
   });
 
-  it('rejects cross-chain bridge between different token symbols', async () => {
+  it('accepts cross-chain bridge between different token symbols and fails only on private balance', async () => {
     const { status, text } = await ctx.client.postRaw(
       '/waas/private-swap',
       {
@@ -71,8 +71,8 @@ describe('WAAS private bridge (integration)', () => {
       },
       ctx.userKp,
     );
-    expect(status).toBe(400);
-    expect(text).toMatch(/same token only/i);
+    expect(status).toBeGreaterThanOrEqual(400);
+    expect(text).toMatch(/insufficient/i);
   });
 
   it('rejects same-chain swap of identical tokens', async () => {

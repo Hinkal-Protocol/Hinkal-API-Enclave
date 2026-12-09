@@ -41,6 +41,7 @@ export interface DepositAndWithdrawOrderBase {
   flatFee: string;
   variableRate: string;
   utxoAmounts: string[];
+  spendAmounts?: string[];
   txCompletionTime?: number;
   ref?: string;
   txHash: string;
@@ -70,7 +71,12 @@ const matchDepositedUtxos = (order: DepositAndWithdrawOrderBase, depositedUtxos:
     if (matchIndex === -1)
       throw new Error(`${THROWN_ERROR_MESSAGES.NO_UTXO_FOUND_MATCHING_AMOUNT_FOR_RECIPIENT}: ${amount}, ${i}`);
     const [match] = availableUtxos.splice(matchIndex, 1);
-    return { recipientAddress: order.recipients[i].address, utxo: match };
+    const spendAmount = order.spendAmounts?.[i];
+    return {
+      recipientAddress: order.recipients[i].address,
+      utxo: match,
+      ...(spendAmount !== undefined && { spendAmount: BigInt(spendAmount) }),
+    };
   });
 };
 
@@ -187,7 +193,11 @@ const dispatchLifiBridgeForOrder = async (
   const needsNativeDeposit = !isNativeInput && recipients.some((recipient) => recipient.quote.nativeFee > 0n);
   const nativeDepositedUtxos = needsNativeDeposit
     ? matchDepositedUtxos(
-        { ...order, utxoAmounts: recipients.map((recipient) => recipient.quote.nativeFee.toString()) },
+        {
+          ...order,
+          utxoAmounts: recipients.map((recipient) => recipient.quote.nativeFee.toString()),
+          spendAmounts: undefined,
+        },
         getOnChainUtxosFromReceipt(receipt, hinkal, order.chainId, zeroAddress),
       )
     : [];
@@ -196,11 +206,13 @@ const dispatchLifiBridgeForOrder = async (
     ...recipient,
     utxo: userDepositedUtxos[i].utxo,
     nativeUtxo: needsNativeDeposit ? nativeDepositedUtxos[i].utxo : undefined,
+    spendAmount: userDepositedUtxos[i].spendAmount,
   }));
 
-  const feeStructures: FeeStructure[] = recipients.map((recipient, i) => {
+  const feeStructures: FeeStructure[] = recipientBridgeUtxos.map((recipient) => {
     const netAmount = isNativeInput ? recipient.bridgeAmount + recipient.quote.nativeFee : recipient.bridgeAmount;
-    return { feeToken: order.feeToken, flatFee: BigInt(order.utxoAmounts[i]) - netAmount, variableRate: 0n };
+    const spent = recipient.spendAmount ?? recipient.utxo.amount;
+    return { feeToken: order.feeToken, flatFee: spent - netAmount, variableRate: 0n };
   });
 
   await waitForDepositedUtxosInMerkleTree(hinkal, order.chainId, [...userDepositedUtxos, ...nativeDepositedUtxos]);

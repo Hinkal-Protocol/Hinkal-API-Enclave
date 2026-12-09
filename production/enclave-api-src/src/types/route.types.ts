@@ -2,6 +2,7 @@ import {
   ERC20Token,
   ExternalActionId,
   FailedResponse,
+  FeeStructure,
   ReceiveVaultBlockReason,
   ReceiveVaultNetwork,
   ReceiveVaultRecord,
@@ -9,6 +10,7 @@ import {
 } from '@hinkal/common';
 import { ethers } from 'ethers';
 import type { Types as TronWebTypes } from 'tronweb';
+import type { TransferQuoteRecord } from '../models/TransferQuoteSchema';
 import type { ReceiveVaultAccountEntry } from './receiveVaultBinding.types';
 
 export type DepositResponse =
@@ -165,7 +167,6 @@ export type DepositAndWithdrawRequest = {
   chainId: number;
   tokenAddress: string;
   recipients: { address: string; amount: string }[];
-  feeToken?: string;
   txCompletionTime?: number;
   ref?: string;
 };
@@ -227,6 +228,75 @@ export type PartnerTransferAddressResponse =
     }
   | FailedResponse;
 
+export enum TransferQuoteMode {
+  SendExact = 'send-exact',
+  ReceiveExact = 'receive-exact',
+}
+
+// amount is the receive amount in receive-exact, the send amount otherwise.
+export type PartnerTransferQuoteRequest = {
+  preview: boolean;
+  mode: TransferQuoteMode;
+  originChainId: number;
+  originTokenAddress: string;
+  destinationChainId: number;
+  destinationTokenAddress: string;
+  amount: string;
+  recipientAddress: string;
+  refundTo: string;
+  slippagePercentage?: number;
+  expiresAt?: number;
+  ref?: string;
+};
+
+export type TransferQuoteAmounts = {
+  sendAmount: string;
+  sendAmountDecimal: string;
+  receiveAmount: string;
+  receiveAmountDecimal: string;
+  fee: string;
+  refundFee: string;
+  durationSeconds: number;
+};
+
+export type PartnerTransferQuote = TransferQuoteAmounts & {
+  transferAddress?: string;
+  acceptedChainIds: number[];
+  expiresAt?: number;
+};
+
+export type TransferQuoteTerms = {
+  request: PartnerTransferQuoteRequest;
+  quote: PartnerTransferQuote;
+  slippagePercentage: number;
+  noteAmount: string;
+  settleFee?: string;
+  payoutFee?: FeeStructure<string>;
+};
+
+export type LoadedTransferQuote = Omit<TransferQuoteRecord, 'terms'> & { terms: TransferQuoteTerms };
+
+// noteAmount: the send amount less the settle fee; an exact quote's payout spends at most this, the rest is refunded.
+// settleFee and payoutFee are locked into the quote.
+export type TransferQuotePricing = {
+  amounts: TransferQuoteAmounts;
+  slippagePercentage: number;
+  noteAmount: bigint;
+  settleFee: bigint;
+  payoutFee: FeeStructure;
+};
+
+export type PartnerTransferQuoteResponse =
+  | {
+      success: true;
+      quoteId: string;
+      issuedAt: number;
+      request: PartnerTransferQuoteRequest;
+      quote: PartnerTransferQuote;
+      signature: string;
+    }
+  | FailedResponse;
+
 export type CloseTransferAddressRequest = {
   networkType: ReceiveVaultNetwork;
   address: string;
@@ -240,6 +310,7 @@ export enum TransferPaymentStatus {
   PaidOut = 'paid-out',
   Refunded = 'refunded',
   Stuck = 'stuck', // in the address or a failed payout, waiting for a refund
+  Waiting = 'waiting', // in a quote address that does not meet the quote yet; refunded if it still doesn't at expiry
 }
 
 // Why a payment is stuck: a failed payout or screening refunds on its own, a closed address usually does, an unsupported token needs manual handling.
@@ -248,6 +319,8 @@ export enum TransferStuckReason {
   AddressClosed = 'address-closed',
   FailedScreening = 'failed-screening',
   TokenNotSupported = 'token-not-supported',
+  OriginMismatch = 'origin-mismatch',
+  BelowMinimum = 'below-minimum',
 }
 
 // One payment into a transfer address.
@@ -259,10 +332,19 @@ export type TransferPayment = {
   payoutTxHash?: string; // only on paid-out
   refundTxHash?: string; // only on refunded
   status: TransferPaymentStatus;
-  reason?: TransferStuckReason; // only on stuck
+  reason?: TransferStuckReason; // only on stuck and waiting
 };
 
-export type TransferPayments = { payments: TransferPayment[] };
+export type TransferAddressPayout = {
+  chainId: number;
+  tokenAddress: string;
+  payoutTxHash: string;
+  payerTxHashes: string[];
+  excessAmount?: string; // what the payout settled over the quote, refunded to refundTo
+  excessRefundTxHashes?: string[];
+};
+
+export type TransferPayments = { payments: TransferPayment[]; payouts: TransferAddressPayout[] };
 
 export type TransferAddressStatusResponse = ({ success: true } & TransferPayments) | FailedResponse;
 

@@ -227,7 +227,6 @@ router.post(
           }));
           const nearFeeStructure = await getDepositAndWithdrawFeeStructure(
             chainId,
-            token.erc20TokenAddress,
             token,
             nearRecipients,
             variableRate,

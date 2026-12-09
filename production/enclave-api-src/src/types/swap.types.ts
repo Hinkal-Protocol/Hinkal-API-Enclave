@@ -87,6 +87,7 @@ export type PrivateSwapExecutionParams = {
   amount: string;
   amountWei: bigint;
   parsedSlippage: number | undefined;
+  vaultAddress?: string;
 };
 
 export type PrivateSwapResult = {

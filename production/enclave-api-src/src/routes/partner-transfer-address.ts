@@ -1,5 +1,4 @@
 import { Request, Response, Router } from 'express';
-import { rateLimit } from 'express-rate-limit';
 import {
   addressToHexFormat,
   ENCLAVE_TRANSACT_VARIABLE_RATE,
@@ -11,7 +10,6 @@ import {
   receiveVaultChainsForNetwork,
   ReceiveVaultNetwork,
 } from '@hinkal/common';
-import { TRANSFER_ADDRESS_STATUS_LIMITER } from '../constants';
 import { getRequestAttribution, partnerKeyMiddleware, requirePartnerKeyMiddleware } from '../middleware';
 import {
   createTransferAddress,
@@ -22,11 +20,14 @@ import {
 } from '../services/receiveVaultBinding';
 import { getRefundToNetworks, getRefundToStuckBalances, recoverRefundToStuckBalance } from '../services/stuckBalances';
 import { getTransferPayments } from '../services/transferAddressStatus';
+import { issueTransferQuote, parseTransferQuoteRequest } from '../services/partnerTransferQuote';
 import {
   CloseTransferAddressRequest,
   CloseTransferAddressResponse,
   PartnerTransferAddressRequest,
   PartnerTransferAddressResponse,
+  PartnerTransferQuoteRequest,
+  PartnerTransferQuoteResponse,
   RefundToRecoverRequest,
   RefundToRecoverResponse,
   RefundToStuckBalancesResponse,
@@ -41,11 +42,6 @@ import { resolveRouteError } from '../utils/routeError';
 // Transfer addresses for partners: a secret API key stands in for the wallet signature, since an API-key
 // address belongs to a fresh account with no owner to sign.
 const router = Router();
-
-const transferAddressStatusLimiter = rateLimit({
-  ...TRANSFER_ADDRESS_STATUS_LIMITER,
-  keyGenerator: (_req, res) => getRequestAttribution(res, undefined).keyId ?? '',
-});
 
 router.post(
   '/partner/transfer-address',
@@ -104,6 +100,39 @@ router.post(
   },
 );
 
+router.post(
+  '/partner/transfer-quote',
+  partnerKeyMiddleware,
+  requirePartnerKeyMiddleware,
+  async (
+    req: Request<object, PartnerTransferQuoteResponse, PartnerTransferQuoteRequest>,
+    res: Response<PartnerTransferQuoteResponse>,
+  ) => {
+    try {
+      const parsed = parseTransferQuoteRequest(req.body);
+      if (parsed.ok === false) {
+        res.status(400).json({ success: false, error: parsed.error });
+        return;
+      }
+
+      const resolvedRef = resolveRefVariableRate(res, parsed.value.ref, ENCLAVE_TRANSACT_VARIABLE_RATE);
+      if (!resolvedRef) return;
+      const { trackedRef, variableRate } = resolvedRef;
+
+      const issued = await issueTransferQuote(parsed.value, {
+        trackedRef,
+        variableRate,
+        attribution: getRequestAttribution(res, trackedRef),
+      });
+      res.status(200).json({ success: true, ...issued });
+    } catch (error) {
+      Logger.error('[/partner/transfer-quote] error:', error);
+      const { status, message } = resolveRouteError(error);
+      res.status(status).json({ success: false, error: message });
+    }
+  },
+);
+
 // Closes the partner's own address early, now or at expiresAt: a payment landing after it is left for refundTo.
 router.post(
   '/partner/transfer-address/close',
@@ -154,7 +183,6 @@ router.get(
   '/partner/transfer-address/status',
   partnerKeyMiddleware,
   requirePartnerKeyMiddleware,
-  transferAddressStatusLimiter,
   async (req: Request<object, TransferAddressStatusResponse>, res: Response<TransferAddressStatusResponse>) => {
     try {
       const { networkType, address } = req.query;

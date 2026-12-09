@@ -1,28 +1,44 @@
 import { NextFunction, Request, Response } from 'express';
 import {
   getErrorMessage,
+  isNonProductionChain,
   isValidPartnerFeeBps,
   Logger,
   PARTNER_API_KEY_HEADER,
-  PARTNER_PUBLISHABLE_KEY_PREFIX,
-  PARTNER_SECRET_KEY_PREFIX,
+  PARTNER_PUBLISHABLE_KEY_PREFIXES,
+  PARTNER_SECRET_KEY_PREFIXES,
+  PartnerApiKeyMode,
 } from '@hinkal/common';
 import { PARTNER_KEY_HEX_PATTERN, PartnerKeyResolution } from '@hinkal/backend-common';
 import { PARTNER_KEY_MARKER } from '../constants';
-import { getPartnerKeyResolution } from '../services/partnerKeyCache';
+import { getPartnerKeyResolution, isPublishableKey } from '../services/partnerKeyCache';
 import { ReferralAttribution } from '../types';
 
 const isWellFormedKey = (apiKey: string) => {
-  const prefix = [PARTNER_SECRET_KEY_PREFIX, PARTNER_PUBLISHABLE_KEY_PREFIX].find((keyPrefix) =>
-    apiKey.startsWith(keyPrefix),
-  );
+  const prefix = [
+    ...Object.values(PARTNER_SECRET_KEY_PREFIXES),
+    ...Object.values(PARTNER_PUBLISHABLE_KEY_PREFIXES),
+  ].find((keyPrefix) => apiKey.startsWith(keyPrefix));
   if (!prefix) return false;
   return PARTNER_KEY_HEX_PATTERN.test(apiKey.slice(prefix.length));
 };
 
 const isOriginAllowed = (req: Request, apiKey: string, resolution: PartnerKeyResolution) => {
-  if (!apiKey.startsWith(PARTNER_PUBLISHABLE_KEY_PREFIX)) return true;
+  if (!isPublishableKey(apiKey)) return true;
   return resolution.allowedOrigins.includes(req.header('origin') ?? '');
+};
+
+const TEST_KEY_CHAIN_FIELDS = ['chainId', 'destinationChainId'];
+
+const requestValues = (req: Request, field: string): unknown[] => {
+  const body = req.body as Record<string, unknown> | undefined;
+  return [body?.[field], req.query[field]].filter((value) => value !== undefined);
+};
+
+const isChainAllowedForKey = (req: Request, resolution: PartnerKeyResolution) => {
+  if (resolution.mode !== PartnerApiKeyMode.Test) return true;
+  const chainIds = TEST_KEY_CHAIN_FIELDS.flatMap((field) => requestValues(req, field)).map(Number);
+  return chainIds.length > 0 && chainIds.every(isNonProductionChain);
 };
 
 export const partnerKeyMiddleware = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
@@ -56,6 +72,11 @@ export const partnerKeyMiddleware = async (req: Request, res: Response, next: Ne
     return;
   }
 
+  if (!isChainAllowedForKey(req, resolution)) {
+    res.status(403).json({ success: false, error: 'Test API keys can only be used on testnet chains' });
+    return;
+  }
+
   res.locals.partnerAttribution = {
     ref: resolution.ref,
     keyId: resolution.keyId,
@@ -67,10 +88,12 @@ export const partnerKeyMiddleware = async (req: Request, res: Response, next: Ne
   next();
 };
 
-// Publishable keys are public and their Origin check can be faked, so only a secret key may create addresses.
+// Publishable keys are public and their Origin check can be faked, and a transfer address takes payments on
+// mainnets whatever chainId is sent, so only a live secret key may create addresses.
 export const requirePartnerKeyMiddleware = (req: Request, res: Response, next: NextFunction): void => {
-  const isSecretKey = req.header(PARTNER_API_KEY_HEADER)?.startsWith(PARTNER_SECRET_KEY_PREFIX);
-  if (!isSecretKey || !(res.locals.partnerAttribution as ReferralAttribution | undefined)?.keyId) {
+  const apiKey = req.header(PARTNER_API_KEY_HEADER) ?? '';
+  const isLiveSecretKey = apiKey.startsWith(PARTNER_SECRET_KEY_PREFIXES[PartnerApiKeyMode.Live]);
+  if (!isLiveSecretKey || !(res.locals.partnerAttribution as ReferralAttribution | undefined)?.keyId) {
     res.status(401).json({ success: false, error: 'A partner secret API key is required' });
     return;
   }

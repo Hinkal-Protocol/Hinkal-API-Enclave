@@ -1,7 +1,7 @@
 import { walletOwnershipMiddleware, xStampMiddleware } from '../../middleware';
 import { parseQueryParams } from '../../utils/request.utils';
 import { parseChainId } from '../../utils/transactionHelpers';
-import { fetchPrivateBalances, fetchPublicBalances } from '../../utils/balance.utils';
+import { fetchPrivateBalances, fetchPublicBalances, fetchStuckBridgeBalances } from '../../utils/balance.utils';
 import { getErrorMessage, Logger } from '@hinkal/common';
 import { Request, Response, Router } from 'express';
 
@@ -70,6 +70,29 @@ router.get(
       const errorMessage = getErrorMessage(err);
       Logger.error('Error fetching stuck UTXO balances:', err);
       res.status(500).send({ status: 'error', message: 'stuck UTXO balance fetch failed', error: errorMessage });
+    }
+  },
+);
+
+router.get(
+  '/waas/stuck-bridge-balance',
+  xStampMiddleware,
+  walletOwnershipMiddleware,
+  async (req: Request, res: Response) => {
+    const { organizationId, userId, walletAddress } = parseQueryParams<{
+      organizationId: string;
+      userId: string;
+      walletAddress: string;
+    }>(req);
+
+    try {
+      const signerPublicKey = res.locals.signerPublicKey as string;
+      const data = await fetchStuckBridgeBalances(organizationId, userId, signerPublicKey, walletAddress);
+      res.send({ status: 'success', data });
+    } catch (err: unknown) {
+      const errorMessage = getErrorMessage(err);
+      Logger.error('Error fetching stuck bridge balances:', err);
+      res.status(500).send({ status: 'error', message: 'stuck bridge balance fetch failed', error: errorMessage });
     }
   },
 );

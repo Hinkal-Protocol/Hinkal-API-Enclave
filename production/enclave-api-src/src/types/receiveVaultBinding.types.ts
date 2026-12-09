@@ -1,6 +1,15 @@
-import { ReceiveVaultBlockedFund, ReceiveVaultNetwork, ReceiveVaultRecord } from '@hinkal/common';
+import {
+  DepositAndBridgeQuote,
+  ERC20Token,
+  FeeStructure,
+  ReceiveVaultBlockedFund,
+  ReceiveVaultNetwork,
+  ReceiveVaultRecord,
+} from '@hinkal/common';
 import { VaultArrival } from '@hinkal/backend-common';
+import type { DepositAndWithdrawRecipient } from './enclaveTypedData.types';
 import type { ReferralAttribution } from './partner.types';
+import type { LoadedTransferQuote } from './route.types';
 
 // Stored in henclave's vault record, every field encrypted on its own. creatorAddress (whose account pays out),
 // networkType and the settle fields come from the record's own plain fields.
@@ -97,6 +106,8 @@ export interface TransferPayout {
   payerTxHashes: string[]; // the payments this settle swept, none already swept by an earlier one
   scheduleId?: string;
   bridge?: TransferPayoutBridge;
+  excessAmount?: string;
+  excessRefundTxHashes?: string[];
   error?: string;
   deploymentMode?: string;
   createdAt: Date;
@@ -108,6 +119,36 @@ export type PayoutOutcome =
   | { state: 'paid-out'; payoutTxHash: string }
   | { state: 'refunded'; refundTxHash?: string } // the bridge bounced and the bounce went to refundTo
   | { state: 'failed'; error: string };
+
+// What a settled note pays out to. bridge is unset when the note is already in the destination token and chain.
+export type PayoutTarget = {
+  token: ERC20Token;
+  note: bigint;
+  recipientAddress: string;
+  refundTo?: string;
+  variableRate: bigint;
+  quote: LoadedTransferQuote | null;
+  bridge?: TransferBridge;
+};
+
+// spend is the part of the note the payout uses; the rest is refunded to refundTo.
+export type PayoutPlan = {
+  spend: bigint;
+  recipients: DepositAndWithdrawRecipient[];
+  feeStructure: FeeStructure;
+  bridgeQuote?: DepositAndBridgeQuote;
+};
+
+// A bridge from a note in token to recipientAddress in destinationToken. lockedFee, when given, is charged instead
+// of today's fee.
+export type BridgeRoute = {
+  token: ERC20Token;
+  destinationToken: ERC20Token;
+  recipientAddress: string;
+  fromAddress: string;
+  variableRate: bigint;
+  lockedFee?: FeeStructure;
+};
 
 export enum TransferRefundKind {
   Vault = 'vault',

@@ -26,14 +26,13 @@ import { encryptOrderFields } from './orderFieldEncryption';
 
 export const getDepositAndWithdrawFeeStructure = (
   chainId: number,
-  feeTokenAddress: string,
   token: ERC20Token,
   recipients: DepositAndWithdrawRecipient[],
   variableRate: bigint,
 ): Promise<FeeStructure> =>
   getFeeStructure(
     chainId,
-    feeTokenAddress,
+    token.erc20TokenAddress,
     [token.erc20TokenAddress],
     ExternalActionId.Transact,
     [],

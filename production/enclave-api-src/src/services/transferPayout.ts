@@ -1,15 +1,7 @@
 import {
-  addressEqual,
-  BPS_DENOMINATOR,
-  calculateGrossUtxoAmounts,
-  calculateTotalFee,
-  calculateWithdrawalAmount,
   DepositAndBridgeQuote,
-  ERC20Token,
   extractMessage,
   FeeStructure,
-  getDepositAndBridgeQuote,
-  getLifiBridgeFees,
   getReceiveVaultSettlement,
   IHinkal,
   isSolanaLike,
@@ -20,7 +12,6 @@ import {
   ScheduledTransactionStatus,
   THROWN_ERROR_MESSAGES,
 } from '@hinkal/common';
-import { getERC20Token } from '@hinkal/erc20-registry';
 import { UpdateQuery } from 'mongoose';
 import { TransferPayoutModel } from '../models/TransferPayoutSchema';
 import { TransferRefundModel } from '../models/TransferRefundSchema';
@@ -28,10 +19,10 @@ import { DEPLOYMENT_MODE, FAILED_PAYOUT_STATUSES, MONGO_DUPLICATE_KEY_ERROR } fr
 import { createPendingPrivateSendVolume } from '../utils/pendingPrivateSendVolume';
 import { getDepositAndWithdrawFeeStructure } from '../utils/depositAndWithdrawHelpers';
 import {
-  DepositAndWithdrawRecipient,
   PayoutOutcome,
+  PayoutPlan,
+  PayoutTarget,
   ReceiveVaultBinding,
-  TransferBridge,
   TransferBridgeProvider,
   TransferPayout,
   TransferPayoutBridge,
@@ -47,20 +38,12 @@ import {
 } from './dispatchWithdrawForOrder';
 import { loadBinding } from './receiveVaultBinding';
 import { resolveDepositAndWithdrawScheduleStatus } from './resolveDepositAndWithdrawScheduleStatus';
+import { loadVaultQuote, matchesQuoteOrigin } from './transferQuoteEnforcement';
+import { payoutTargetOf, planPayout } from './transferPayoutPlan';
 
 type TransferPayoutOrder = DepositAndWithdrawOrderBase & Pick<ReceiveVaultBinding, 'keyId' | 'partnerFeeBps'>;
 
-type PayoutRequest = {
-  base: Omit<TransferPayoutOrder, 'recipients' | 'feeToken' | 'flatFee' | 'variableRate'>;
-  settlement: ReceiveVaultSettlement;
-  recipientAddress: string;
-  variableRate: bigint;
-};
-
-type DispatchedPayout = { order: TransferPayoutOrder; scheduleId: string; bridge?: TransferPayoutBridge };
-
-// Note a bridge spends, and the fee and recipients it is dispatched with.
-type BridgeCost = { gross: bigint; feeStructure: FeeStructure; recipients: DepositAndWithdrawRecipient[] };
+type PayoutBase = Omit<TransferPayoutOrder, 'recipients' | 'feeToken' | 'flatFee' | 'variableRate'>;
 
 const payoutKey = (chainId: number, settleTxHash: string) => `${chainId}:${settleTxHash}`;
 
@@ -82,131 +65,43 @@ const feeFields = ({ feeToken, flatFee, variableRate }: FeeStructure) => ({
   variableRate: variableRate.toString(),
 });
 
-// Sized as private-send-bridge sizes its deposit.
-const bridgeCost = async (
-  hinkal: IHinkal,
-  token: ERC20Token,
-  quote: DepositAndBridgeQuote,
-  variableRate: bigint,
-): Promise<BridgeCost> => {
-  const [lifi] = quote.lifiRecipients ?? [];
-  if (lifi) {
-    const fees = await getLifiBridgeFees(hinkal, token, [lifi], variableRate);
-    // The settled note is the only input: there is no native note to pay LIFI's extra fee from.
-    if (fees.needsNativeDeposit) throw new Error(THROWN_ERROR_MESSAGES.TRANSFER_BRIDGE_NATIVE_FEE_NOT_SUPPORTED);
-    return {
-      gross: fees.mainTokenAmounts[0],
-      feeStructure: fees.feeStructure,
-      recipients: [{ address: lifi.recipientAddress, amount: lifi.bridgeAmount.toString() }],
-    };
-  }
-
-  const [leg] = quote.nearLegs ?? [];
-  if (!leg) throw new Error(THROWN_ERROR_MESSAGES.NO_RECIPIENTS_TO_BRIDGE);
-  const recipients = [{ address: leg.depositAddress, amount: leg.amount.toString() }];
-  const feeStructure = await getDepositAndWithdrawFeeStructure(
+// What the plan leaves of the note is refunded, unless the refund fee would eat it: then it goes to the fee, so the
+// recipient still gets exactly the planned amount.
+const unrefundedExcess = async ({ token, note, refundTo }: PayoutTarget, spend: bigint): Promise<bigint> => {
+  const excess = note - spend;
+  if (excess <= 0n || !refundTo) return 0n;
+  const { flatFee } = await getDepositAndWithdrawFeeStructure(
     token.chainId,
-    token.erc20TokenAddress,
     token,
-    recipients,
-    variableRate,
+    [{ address: refundTo, amount: excess.toString() }],
+    0n,
   );
-  const gross = isSolanaLike(token.chainId)
-    ? leg.amount + calculateTotalFee(leg.amount, feeStructure)
-    : calculateGrossUtxoAmounts([leg.amount], feeStructure)[0];
-  return { gross, feeStructure, recipients };
+  return excess > flatFee ? excess : 0n;
 };
 
-const withdrawPayout = async (
-  hinkal: IHinkal,
-  { base, settlement, recipientAddress, variableRate }: PayoutRequest,
-): Promise<DispatchedPayout> => {
-  const token = getERC20Token(settlement.tokenAddress, base.chainId);
-  if (!token) throw new Error(THROWN_ERROR_MESSAGES.TOKEN_NOT_FOUND_ON_CHAIN);
-  // Solana prices recipient account rent into the fee, so it needs the recipient.
-  const feeStructure = await getDepositAndWithdrawFeeStructure(
-    base.chainId,
-    settlement.tokenAddress,
-    token,
-    [{ address: recipientAddress, amount: settlement.amount.toString() }],
-    variableRate,
-  );
-  // The whole note is withdrawn and the fee comes out of it, so the recipient (and partner volume) gets the rest.
-  // EVM/Tron charge the variable fee on the note minus the flat fee, Solana on what the recipient gets.
-  const net = isSolanaLike(base.chainId)
-    ? calculateWithdrawalAmount(-settlement.amount, feeStructure)
-    : ((settlement.amount - feeStructure.flatFee) * (BPS_DENOMINATOR - feeStructure.variableRate)) / BPS_DENOMINATOR;
-  if (net <= 0n) throw new Error(THROWN_ERROR_MESSAGES.INSUFFICIENT_BALANCE_TO_COVER_FEE);
-  const order = {
+const buildOrder = async (base: PayoutBase, target: PayoutTarget, plan: PayoutPlan) => {
+  const excess = await unrefundedExcess(target, plan.spend);
+  const spend = target.note - excess;
+  const flatFee = plan.feeStructure.flatFee + (spend - plan.spend);
+  const order: TransferPayoutOrder = {
     ...base,
-    recipients: [{ address: recipientAddress, amount: net.toString() }],
-    ...feeFields(feeStructure),
+    recipients: plan.recipients,
+    ...feeFields({ ...plan.feeStructure, flatFee }),
+    ...(excess > 0n && { spendAmounts: [spend.toString()] }),
   };
-  return { order, scheduleId: await dispatchWithdraw(hinkal, order) };
+  return { order, excess };
 };
 
-// The amount is only known now, so the fee comes out of it: quote once to price the fee, again for what is left.
-const bridgePayout = async (
-  hinkal: IHinkal,
-  { base, settlement, recipientAddress, variableRate }: PayoutRequest,
-  { destinationChainId, destinationTokenAddress, slippagePercentage }: TransferBridge,
-): Promise<DispatchedPayout> => {
-  const token = getERC20Token(settlement.tokenAddress, base.chainId);
-  const destinationToken = getERC20Token(destinationTokenAddress, destinationChainId);
-  if (!token || !destinationToken) throw new Error(THROWN_ERROR_MESSAGES.TOKEN_NOT_FOUND_ON_CHAIN);
-
-  const probeQuote = await getDepositAndBridgeQuote(
-    hinkal,
-    token,
-    destinationToken,
-    [settlement.amount],
-    [recipientAddress],
-    slippagePercentage,
-  );
-  const probe = await bridgeCost(hinkal, token, probeQuote, variableRate);
-  const probeFee = probe.gross - settlement.amount;
-  const net = settlement.amount - probeFee;
-  if (net <= 0n) throw new Error(THROWN_ERROR_MESSAGES.INSUFFICIENT_BALANCE_TO_COVER_FEE);
-
-  const quote = await getDepositAndBridgeQuote(
-    hinkal,
-    token,
-    destinationToken,
-    [net],
-    [recipientAddress],
-    slippagePercentage,
-  );
-  const cost = await bridgeCost(hinkal, token, quote, variableRate);
-  const costFee = cost.gross - net;
-
-  // Prices move between the two quotes: pay the first fee by taking any rise off the flat fee.
-  // The relayer's own fee validation rejects it if that leaves the flat fee too low.
-  const flatFee = cost.feeStructure.flatFee - (costFee - probeFee);
-
-  const order = {
-    ...base,
-    recipients: cost.recipients,
-    ...feeFields({ ...cost.feeStructure, flatFee }),
-  };
-  // Picked as dispatchBridgeQuoteForOrder picks it.
+// Picked as dispatchBridgeQuoteForOrder picks it.
+const payoutBridgeOf = (chainId: number, quote: DepositAndBridgeQuote): TransferPayoutBridge => {
   const [lifi] = quote.lifiRecipients ?? [];
-  const bridge: TransferPayoutBridge = lifi
+  return lifi
     ? {
         provider: TransferBridgeProvider.Lifi,
-        temporaryWallet: normalizeAddress(base.chainId, lifi.temporarySubAccount.ethAddress),
+        temporaryWallet: normalizeAddress(chainId, lifi.temporarySubAccount.ethAddress),
       }
     : { provider: TransferBridgeProvider.NearIntents, depositAddress: quote.nearLegs?.[0]?.depositAddress };
-  return { order, scheduleId: await dispatchBridgeQuoteForOrder(hinkal, order, quote), bridge };
 };
-
-const transferBridgeOf = ({
-  destinationChainId,
-  destinationTokenAddress,
-  slippagePercentage,
-}: ReceiveVaultBinding): TransferBridge | undefined =>
-  destinationChainId === undefined || destinationTokenAddress === undefined
-    ? undefined
-    : { destinationChainId, destinationTokenAddress, slippagePercentage };
 
 const withdrawToRecipient = async (
   chainId: number,
@@ -214,42 +109,50 @@ const withdrawToRecipient = async (
   binding: ReceiveVaultBinding,
   settlement: ReceiveVaultSettlement,
 ): Promise<void> => {
-  const { creatorAddress, recipientAddress } = binding;
-  const request: PayoutRequest = {
-    base: {
-      orderId: payoutKey(chainId, settleTxHash),
-      chainId,
-      senderAddress: creatorAddress,
-      utxoAmounts: [settlement.amount.toString()],
-      tokenAddress: settlement.tokenAddress,
-      ref: binding.attributionRef,
-      keyId: binding.keyId,
-      partnerFeeBps: binding.partnerFeeBps,
-      txHash: settleTxHash,
-    },
-    settlement,
-    recipientAddress,
-    variableRate: BigInt(binding.variableRate),
+  const { creatorAddress } = binding;
+  // A payment the keeper should have held is refunded, not paid out: the quote never covered it.
+  const quote = await loadVaultQuote(chainId, settlement.vaultAddress);
+  if (quote && !matchesQuoteOrigin(quote, chainId, settlement.tokenAddress)) {
+    throw new Error(THROWN_ERROR_MESSAGES.TRANSFER_QUOTE_ORIGIN_MISMATCH);
+  }
+  const target = payoutTargetOf(chainId, binding, settlement.tokenAddress, settlement.amount, quote);
+  const base: PayoutBase = {
+    orderId: payoutKey(chainId, settleTxHash),
+    chainId,
+    senderAddress: creatorAddress,
+    utxoAmounts: [settlement.amount.toString()],
+    tokenAddress: settlement.tokenAddress,
+    ref: binding.attributionRef,
+    keyId: binding.keyId,
+    partnerFeeBps: binding.partnerFeeBps,
+    txHash: settleTxHash,
   };
-  const bridge = transferBridgeOf(binding);
-  // An EVM vault works on every EVM chain, so a payment can arrive already in the destination token: nothing to bridge.
-  const needsBridge =
-    bridge &&
-    !(
-      bridge.destinationChainId === chainId &&
-      addressEqual(chainId, bridge.destinationTokenAddress, settlement.tokenAddress)
-    );
 
-  const {
-    order,
-    scheduleId,
-    bridge: usedBridge,
-  } = await hinkalInitializerService.withHinkalForAddress(creatorAddress, chainId, (hinkal) =>
-    needsBridge ? bridgePayout(hinkal, request, bridge) : withdrawPayout(hinkal, request),
+  const { order, excess, scheduleId, bridge } = await hinkalInitializerService.withHinkalForAddress(
+    creatorAddress,
+    chainId,
+    async (hinkal) => {
+      const plan = await planPayout(hinkal, target);
+      const built = await buildOrder(base, target, plan);
+      return {
+        ...built,
+        scheduleId: plan.bridgeQuote
+          ? await dispatchBridgeQuoteForOrder(hinkal, built.order, plan.bridgeQuote)
+          : await dispatchWithdraw(hinkal, built.order),
+        bridge: plan.bridgeQuote && payoutBridgeOf(chainId, plan.bridgeQuote),
+      };
+    },
   );
   await updatePayout(
     { chainId, settleTxHash, status: TransferPayoutStatus.Processing },
-    { $set: { status: TransferPayoutStatus.WithdrawScheduled, scheduleId, ...(usedBridge && { bridge: usedBridge }) } },
+    {
+      $set: {
+        status: TransferPayoutStatus.WithdrawScheduled,
+        scheduleId,
+        ...(bridge && { bridge }),
+        ...(excess > 0n && { excessAmount: excess.toString() }),
+      },
+    },
   );
   await createPendingPrivateSendVolume(order, scheduleId).catch((err) =>
     Logger.error(`[transfer-settle] failed to track partner volume for ${payoutKey(chainId, settleTxHash)}:`, err),

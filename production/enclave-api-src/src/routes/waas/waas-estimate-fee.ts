@@ -1,4 +1,5 @@
 import { Request, Response, Router } from 'express';
+import { API_ERROR_MESSAGES, HttpError } from '@hinkal/common';
 import { parseChainId, resolveAndValidateSwapRequest, resolveToken } from '../../utils/transactionHelpers';
 import { resolveBridgeSlippagePercent } from '../../utils/bridgeSlippage';
 import { sendError } from '../../utils/routeError';
@@ -9,6 +10,7 @@ import { resolveTargetUser } from '../../utils';
 import { WaasSpendFeeAction } from '../../types';
 import { PERCENT_TO_DECIMAL } from '../../constants/swap.constants';
 import { WaasFeeEstimateAction } from '@hinkal/common/types/enclaveApi.types';
+import { caseInsensitiveEqual } from '@hinkal/common/functions/utils/caseInsensitive.utils';
 
 const router = Router();
 
@@ -78,6 +80,10 @@ router.post('/waas/estimate-fee', xStampMiddleware, async (req: Request, res: Re
           toChainId,
         );
         if (!isCrossChain) return estimatePrivateSwapFee(hinkal, inToken, outToken, String(amount), parsedSlippage);
+
+        if (!caseInsensitiveEqual(inToken.symbol, outToken.symbol)) {
+          throw new HttpError(400, API_ERROR_MESSAGES.CROSS_CHAIN_SWAP_SAME_TOKEN_ONLY);
+        }
 
         const slippage =
           (await resolveBridgeSlippagePercent(inToken, String(amount), parsedSlippage)) * PERCENT_TO_DECIMAL;

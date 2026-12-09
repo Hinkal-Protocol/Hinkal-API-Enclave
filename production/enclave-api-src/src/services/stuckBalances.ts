@@ -22,7 +22,12 @@ import {
 import { getERC20Token } from '@hinkal/erc20-registry';
 import { executeReceiveVaultRecoverWithFee } from '../utils/receiveVaultHenclaveCalls';
 import { trackReceiveVaultRecovery } from '../utils/trackReceiveVaultRecovery';
-import { recordBridgeRefund, recordTransferRefund } from './transferRefund';
+import {
+  findUnrefundedExcessPayouts,
+  recordBridgeRefund,
+  recordExcessRefund,
+  recordTransferRefund,
+} from './transferRefund';
 import { hinkalInitializerService } from './hinkalInitializerService';
 import { partnerCreatorAddress } from './receiveVaultBinding';
 import {
@@ -50,13 +55,27 @@ export const sumByToken = (balances: TokenBalance[]): Map<string, bigint> => {
   return totals;
 };
 
-export const getStuckUtxoBalances = async (hinkal: Hinkal<unknown>, chainId: number): Promise<TokenBalance[]> => {
-  const balancesByChain = await hinkal.getTotalBalances([chainId], undefined, undefined, false, true, true);
+const getUtxoBalances = async (
+  hinkal: Hinkal<unknown>,
+  chainId: number,
+  useBlockedUtxos: boolean,
+): Promise<TokenBalance[]> => {
+  const balancesByChain = await hinkal.getTotalBalances([chainId], undefined, undefined, false, true, useBlockedUtxos);
   const chainBalances = balancesByChain.get(chainId);
   if (!chainBalances)
     throw new Error(`${THROWN_ERROR_MESSAGES.FAILED_TO_FETCH_STUCK_BALANCES_FOR_CHAINID}: ${chainId}`);
   return chainBalances;
 };
+
+export const getStuckUtxoBalances = (hinkal: Hinkal<unknown>, chainId: number): Promise<TokenBalance[]> =>
+  getUtxoBalances(hinkal, chainId, true);
+
+// A transfer creator account only gets unblocked notes as the change an exact quote's payout leaves.
+export const getChangeUtxoBalances = async (hinkal: Hinkal<unknown>, chainId: number): Promise<TokenBalance[]> =>
+  (await getUtxoBalances(hinkal, chainId, false)).filter(({ balance }) => balance > 0n);
+
+const hasTokenBalance = (chainId: number, balances: TokenBalance[], tokenAddress: string): boolean =>
+  balances.some(({ token, balance }) => balance > 0n && addressEqual(chainId, token.erc20TokenAddress, tokenAddress));
 
 export const recoverStuckBridgeBalances = async (
   hinkal: Hinkal<unknown>,
@@ -187,13 +206,17 @@ const loadBlockedFunds = (hinkal: Hinkal<unknown>): Promise<ReceiveVaultBlockedF
     .catch(failOnScanError(StuckBalanceKind.Vault));
 
 // blockedFunds may be passed in: the vault scan covers every chain of the network, so one scan serves them all.
+// includeChange adds unblocked notes to the utxo kind, only for transfer creator accounts.
 export const getStuckBalances = async (
   hinkal: Hinkal<unknown>,
   chainId: number,
   blockedFunds?: ReceiveVaultBlockedFund[],
+  includeChange = false,
 ): Promise<StuckBalance[]> => {
   const [utxoBalances, bridgeBalances, vaultFunds] = await Promise.all([
-    getStuckUtxoBalances(hinkal, chainId).catch(failOnScanError(StuckBalanceKind.Utxo)),
+    Promise.all([getStuckUtxoBalances(hinkal, chainId), includeChange ? getChangeUtxoBalances(hinkal, chainId) : []])
+      .then((balances) => balances.flat())
+      .catch(failOnScanError(StuckBalanceKind.Utxo)),
     hinkal.getStuckBridgeBalances([chainId]).catch(failOnScanError(StuckBalanceKind.Bridge)),
     blockedFunds ?? loadBlockedFunds(hinkal),
   ]);
@@ -288,7 +311,7 @@ const scanCreator = async (creatorAddress: string, network: ReceiveVaultNetwork)
       try {
         if (typeof blockedFunds === 'string') throw new Error(blockedFunds);
         const balances = await hinkalInitializerService.withHinkalForAddress(creatorAddress, chainId, (hinkal) =>
-          getStuckBalances(hinkal, chainId, blockedFunds),
+          getStuckBalances(hinkal, chainId, blockedFunds, true),
         );
         return { chainId, balances };
       } catch (err) {
@@ -366,8 +389,24 @@ export const refundStuckUtxos = async (
   return result;
 };
 
+// The change exact quotes' payouts left goes to refundTo; the payouts it came from record the refund.
+export const refundChangeUtxos = async (
+  hinkal: Hinkal<unknown>,
+  creatorAddress: string,
+  chainId: number,
+  tokenAddress: string,
+  refundTo: string,
+): Promise<{ txHashes: string[] }> => {
+  const token = getERC20Token(tokenAddress, chainId);
+  if (!token) throw new HttpError(400, API_ERROR_MESSAGES.TOKEN_NOT_FOUND);
+  const settleTxHashes = await findUnrefundedExcessPayouts(chainId, creatorAddress, tokenAddress);
+  const txHashes = await hinkal.withdrawAllUtxos(token, refundTo, false);
+  recordExcessRefund(chainId, settleTxHashes, txHashes);
+  return { txHashes };
+};
+
 // Only the requested kind is scanned, so another kind's scan failing cannot block it. Vault funds need one tx per
-// vault; notes and bridge bounces recover in one call per token.
+// vault; notes and bridge bounces recover in one call per token, blocked notes and change separately.
 const recoverCreatorToRefundTo = async (
   hinkal: Hinkal<unknown>,
   creatorAddress: string,
@@ -389,26 +428,36 @@ const recoverCreatorToRefundTo = async (
       }, Promise.resolve([]));
   }
 
-  const balances =
-    kind === StuckBalanceKind.Utxo
-      ? await getStuckUtxoBalances(hinkal, chainId)
-      : await hinkal.getStuckBridgeBalances([chainId]);
-  if (
-    !balances.some(({ token, balance }) => balance > 0n && addressEqual(chainId, token.erc20TokenAddress, tokenAddress))
-  )
-    return [];
-  const recovery =
-    kind === StuckBalanceKind.Utxo
-      ? refundStuckUtxos(hinkal, creatorAddress, chainId, tokenAddress, refundTo)
-      : recoverStuckBridge({
-          hinkal,
-          chainId,
-          tokenAddress,
-          recipientAddress: refundTo,
-          attribution: {},
-          transferCreatorAddress: creatorAddress,
-        });
-  return [await recovery.catch((error): RefundToRecoverResult => ({ error: getErrorMessage(error) }))];
+  const toResult = (recovery: Promise<RefundToRecoverResult>) =>
+    recovery.catch((error): RefundToRecoverResult => ({ error: getErrorMessage(error) }));
+
+  if (kind === StuckBalanceKind.Utxo) {
+    const [blocked, change] = await Promise.all([
+      getStuckUtxoBalances(hinkal, chainId),
+      getChangeUtxoBalances(hinkal, chainId),
+    ]);
+    // One after the other: both spend from the same account.
+    const results: RefundToRecoverResult[] = [];
+    if (hasTokenBalance(chainId, blocked, tokenAddress))
+      results.push(await toResult(refundStuckUtxos(hinkal, creatorAddress, chainId, tokenAddress, refundTo)));
+    if (hasTokenBalance(chainId, change, tokenAddress))
+      results.push(await toResult(refundChangeUtxos(hinkal, creatorAddress, chainId, tokenAddress, refundTo)));
+    return results;
+  }
+
+  if (!hasTokenBalance(chainId, await hinkal.getStuckBridgeBalances([chainId]), tokenAddress)) return [];
+  return [
+    await toResult(
+      recoverStuckBridge({
+        hinkal,
+        chainId,
+        tokenAddress,
+        recipientAddress: refundTo,
+        attribution: {},
+        transferCreatorAddress: creatorAddress,
+      }),
+    ),
+  ];
 };
 
 // One token and kind on one chain, from every one of the partner's addresses that refund to refundTo. We send

@@ -10,11 +10,19 @@ import { RecentlyAttemptedVault, RefundCreator, StuckBalanceKind } from '../type
 import { loadRecentlyAttemptedVaults } from '../utils/receiveVaultHenclaveCalls';
 import { hinkalInitializerService } from './hinkalInitializerService';
 import { loadBinding } from './receiveVaultBinding';
-import { getStuckBalances, recoverStuckBalance, recoverVaultFundWithFee, refundStuckUtxos } from './stuckBalances';
+import {
+  getChangeUtxoBalances,
+  getStuckBalances,
+  recoverStuckBalance,
+  recoverVaultFundWithFee,
+  refundChangeUtxos,
+  refundStuckUtxos,
+  sumByToken,
+} from './stuckBalances';
 
 // Refunds an API-key address's stuck funds to its refundTo: notes and bridge bounces through the same recovery
-// a wallet owner uses, vault funds through recoverWithFee (the relayer submits it and keeps the fee). Only
-// addresses the keeper found funds in within the last hour are checked.
+// a wallet owner uses, vault funds through recoverWithFee (the relayer submits it and keeps the fee), and the change
+// an exact quote's payout left. Only addresses the keeper found funds in within the last hour are checked.
 class VaultRefundService {
   private timer: NodeJS.Timeout | null = null;
 
@@ -122,6 +130,8 @@ class VaultRefundService {
       );
     }, Promise.resolve());
 
+    await this.refundChange(hinkal, chainId, creatorAddress, refundTo);
+
     if (!sources.some(({ kind }) => kind === StuckBalanceKind.Vault)) return;
     const { blockedFunds } = await hinkal.getReceiveVaultAccount();
     await blockedFunds
@@ -130,6 +140,23 @@ class VaultRefundService {
         await previous;
         await this.refundFund(hinkal, fund, refundTo, creatorAddress);
       }, Promise.resolve());
+  }
+
+  // Change appears when a payout tx is mined, so like a stuck note it waits for a balance unchanged across two sweeps.
+  private async refundChange(hinkal: Hinkal<unknown>, chainId: number, creatorAddress: string, refundTo: string) {
+    const change = sumByToken(await getChangeUtxoBalances(hinkal, chainId));
+    await Array.from(change).reduce(async (previous, [tokenAddress, amount]) => {
+      await previous;
+      const key = `change:${creatorAddress}:${chainId}:${tokenAddress}`;
+      this.currentStuck.set(key, String(amount));
+      if (this.previousStuck.get(key) !== String(amount)) return;
+      await refundChangeUtxos(hinkal, creatorAddress, chainId, tokenAddress, refundTo).catch((err) =>
+        Logger.error(
+          `[VaultRefundService] change refund of ${tokenAddress} for ${creatorAddress} on ${chainId} failed:`,
+          getErrorMessage(err),
+        ),
+      );
+    }, Promise.resolve());
   }
 
   private async refundFund(

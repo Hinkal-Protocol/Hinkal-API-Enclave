@@ -23,6 +23,8 @@ const TransferPayoutSchema = new Schema<TransferPayout>(
     payerTxHashes: { type: [String], default: [] },
     scheduleId: { type: String },
     bridge: { type: TransferPayoutBridgeSchema },
+    excessAmount: { type: String },
+    excessRefundTxHashes: { type: [String], default: undefined },
     error: { type: String },
     deploymentMode: { type: String },
   },

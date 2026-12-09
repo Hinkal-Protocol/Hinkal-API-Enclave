@@ -24,7 +24,7 @@ export const executePrivateBridgeSwap = async (
         inToken,
         outToken,
         amount,
-        undefined,
+        params.vaultAddress,
         bridgeSlippage,
         inToken.erc20TokenAddress,
         undefined,
