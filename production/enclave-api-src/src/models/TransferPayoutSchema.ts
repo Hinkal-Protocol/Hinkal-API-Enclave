@@ -1,13 +1,25 @@
 import mongoose, { Schema } from 'mongoose';
-import { TransferBridgeProvider, TransferPayout, TransferPayoutBridge, TransferPayoutStatus } from '../types';
+import {
+  TransferBridgeDeliveryStatus,
+  TransferBridgeProvider,
+  TransferPayout,
+  TransferPayoutBridge,
+  TransferPayoutStatus,
+} from '../types';
 
 const TransferPayoutBridgeSchema = new Schema<TransferPayoutBridge>(
   {
     provider: { type: String, enum: Object.values(TransferBridgeProvider), required: true },
     temporaryWallet: { type: String },
     depositAddress: { type: String },
+    status: { type: String, enum: Object.values(TransferBridgeDeliveryStatus) },
+    destinationTxHash: { type: String },
+    receivedAmount: { type: String },
+    receivedTokenAddress: { type: String },
+    checkedAt: { type: Date },
     refunded: { type: Boolean },
     refundTxHash: { type: String },
+    refundTokenAddress: { type: String },
   },
   { _id: false },
 );
@@ -23,6 +35,7 @@ const TransferPayoutSchema = new Schema<TransferPayout>(
     payerTxHashes: { type: [String], default: [] },
     scheduleId: { type: String },
     bridge: { type: TransferPayoutBridgeSchema },
+    recipientAmount: { type: String },
     excessAmount: { type: String },
     excessRefundTxHashes: { type: [String], default: undefined },
     error: { type: String },

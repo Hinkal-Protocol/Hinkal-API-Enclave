@@ -80,19 +80,37 @@ export enum TransferBridgeProvider {
   NearIntents = 'near-intents',
 }
 
+export enum TransferBridgeDeliveryStatus {
+  Pending = 'pending',
+  Delivered = 'delivered',
+  Refunded = 'refunded',
+  Failed = 'failed',
+}
+
+export interface TransferBridgeDelivery {
+  status: TransferBridgeDeliveryStatus;
+  destinationTxHash?: string;
+  receivedAmount?: string;
+  receivedTokenAddress?: string;
+}
+
 // The bridge a payout went through, so the refund of a bounce can find its payout.
-export interface TransferPayoutBridge {
+export interface TransferPayoutBridge extends Partial<TransferBridgeDelivery> {
   provider: TransferBridgeProvider;
   temporaryWallet?: string; // LI.FI: a bounce comes back to this wallet
   depositAddress?: string; // NEAR Intents: every bounce lands in one account, so its status says which bounced
+  checkedAt?: Date;
   refunded?: boolean;
   refundTxHash?: string;
+  refundTokenAddress?: string;
 }
 
-// LI.FI's status of a bridge by its source tx. DONE with REFUNDED means the funds went back, not to the recipient.
+// LI.FI's status of a bridge by its source tx. DONE with REFUNDED means the funds went back, not to the recipient;
+// DONE with PARTIAL means the recipient got a different token than requested.
 export type LifiBridgeStatus = {
   status: 'NOT_FOUND' | 'INVALID' | 'PENDING' | 'DONE' | 'FAILED';
   substatus?: string;
+  receiving?: { txHash?: string; amount?: string; chainId?: number; token?: { address?: string } };
 };
 
 // Addresses are stored normalized (normalizeAddress), so the status route can match them.
@@ -106,6 +124,7 @@ export interface TransferPayout {
   payerTxHashes: string[]; // the payments this settle swept, none already swept by an earlier one
   scheduleId?: string;
   bridge?: TransferPayoutBridge;
+  recipientAmount?: string; // direct withdraw only: what the recipient gets
   excessAmount?: string;
   excessRefundTxHashes?: string[];
   error?: string;
@@ -178,6 +197,7 @@ export type ChainVaultArrival = VaultArrival & { chainId: number };
 export type TransferPaymentSources = {
   payouts: TransferPayout[];
   outcomes: Map<string, PayoutOutcome>;
+  deliveries: Map<string, TransferBridgeDelivery>;
   refunds: TransferRefund[];
   blockedFunds: ReceiveVaultBlockedFund[];
 };

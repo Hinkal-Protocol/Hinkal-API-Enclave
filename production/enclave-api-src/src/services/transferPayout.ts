@@ -128,18 +128,25 @@ const withdrawToRecipient = async (
     txHash: settleTxHash,
   };
 
-  const { order, excess, scheduleId, bridge } = await hinkalInitializerService.withHinkalForAddress(
+  const { order, excess, scheduleId, bridge, recipientAmount } = await hinkalInitializerService.withHinkalForAddress(
     creatorAddress,
     chainId,
     async (hinkal) => {
       const plan = await planPayout(hinkal, target);
       const built = await buildOrder(base, target, plan);
+      if (plan.bridgeQuote) {
+        return {
+          ...built,
+          scheduleId: await dispatchBridgeQuoteForOrder(hinkal, built.order, plan.bridgeQuote),
+          bridge: payoutBridgeOf(chainId, plan.bridgeQuote),
+          recipientAmount: undefined,
+        };
+      }
       return {
         ...built,
-        scheduleId: plan.bridgeQuote
-          ? await dispatchBridgeQuoteForOrder(hinkal, built.order, plan.bridgeQuote)
-          : await dispatchWithdraw(hinkal, built.order),
-        bridge: plan.bridgeQuote && payoutBridgeOf(chainId, plan.bridgeQuote),
+        scheduleId: await dispatchWithdraw(hinkal, built.order),
+        bridge: undefined,
+        recipientAmount: plan.recipients[0].amount,
       };
     },
   );
@@ -150,6 +157,7 @@ const withdrawToRecipient = async (
         status: TransferPayoutStatus.WithdrawScheduled,
         scheduleId,
         ...(bridge && { bridge }),
+        ...(recipientAmount && { recipientAmount }),
         ...(excess > 0n && { excessAmount: excess.toString() }),
       },
     },

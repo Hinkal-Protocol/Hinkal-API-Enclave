@@ -1,24 +1,22 @@
 import mongoose from 'mongoose';
 import {
   getErrorMessage,
-  getOneClickStatus,
-  httpClient,
   Logger,
   normalizeAddress,
   StuckBridgeBalance,
   waitForTransactionConfirmation,
 } from '@hinkal/common';
 import { VaultArrivalModel } from '@hinkal/backend-common';
-import { LIFI_STATUS_URL } from '../constants';
 import { TransferPayoutModel } from '../models/TransferPayoutSchema';
 import { TransferRefundModel } from '../models/TransferRefundSchema';
 import {
-  LifiBridgeStatus,
+  TransferBridgeDeliveryStatus,
   TransferBridgeProvider,
   TransferPayoutStatus,
   TransferRefundKind,
   TransferRefundRecord,
 } from '../types';
+import { resolveBridgeDelivery } from './transferBridgeDelivery';
 import { resolvePayoutOutcome } from './transferPayout';
 
 // A vault refund returns every payment of the token no settle or earlier refund took.
@@ -121,7 +119,11 @@ export const recordBridgeRefund = async (
   balance: StuckBridgeBalance,
   refundTxHash: string | undefined,
 ): Promise<void> => {
-  const refunded = { 'bridge.refunded': true, ...(refundTxHash && { 'bridge.refundTxHash': refundTxHash }) };
+  const refunded = {
+    'bridge.refunded': true,
+    'bridge.refundTokenAddress': normalizeAddress(chainId, balance.token.erc20TokenAddress),
+    ...(refundTxHash && { 'bridge.refundTxHash': refundTxHash }),
+  };
   const notRefunded = mongoose.trusted({ $ne: true });
   try {
     if ('ethAddress' in balance) {
@@ -134,10 +136,11 @@ export const recordBridgeRefund = async (
       const outcome = await resolvePayoutOutcome(payout);
       if (outcome.state !== 'paid-out') return;
       // What a delivered bridge left in its wallet is dust, not a bounce.
-      const { status, substatus } = await httpClient.get<LifiBridgeStatus>(
-        `${LIFI_STATUS_URL}?txHash=${outcome.payoutTxHash}`,
-      );
-      if (status === 'FAILED' || substatus === 'REFUNDED')
+      const delivery = await resolveBridgeDelivery(payout, outcome.payoutTxHash, true);
+      if (
+        delivery?.status === TransferBridgeDeliveryStatus.Failed ||
+        delivery?.status === TransferBridgeDeliveryStatus.Refunded
+      )
         await TransferPayoutModel.updateOne({ chainId, settleTxHash: payout.settleTxHash }, { $set: refunded });
       return;
     }
@@ -149,15 +152,9 @@ export const recordBridgeRefund = async (
       'bridge.refunded': notRefunded,
     }).lean();
     const bounced = await Promise.all(
-      payouts.map(async ({ settleTxHash, bridge }) => {
-        if (!bridge?.depositAddress) return undefined;
-        try {
-          const { status } = await getOneClickStatus(bridge.depositAddress);
-          return status === 'REFUNDED' ? settleTxHash : undefined;
-        } catch (err) {
-          Logger.error(`[transfer-refund] NEAR status of ${bridge.depositAddress} failed:`, getErrorMessage(err));
-          return undefined;
-        }
+      payouts.map(async (payout) => {
+        const delivery = await resolveBridgeDelivery(payout, undefined, true);
+        return delivery?.status === TransferBridgeDeliveryStatus.Refunded ? payout.settleTxHash : undefined;
       }),
     );
     const settleTxHashes = bounced.filter((txHash): txHash is string => !!txHash);

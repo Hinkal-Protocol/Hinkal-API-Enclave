@@ -307,7 +307,8 @@ export type CloseTransferAddressResponse = { success: true; expiresAt: number } 
 
 export enum TransferPaymentStatus {
   Processing = 'processing', // arrived, not paid out yet
-  PaidOut = 'paid-out',
+  Delivering = 'delivering', // payout tx mined on the source chain, the bridge or swap has not delivered yet
+  PaidOut = 'paid-out', // the recipient got the funds
   Refunded = 'refunded',
   Stuck = 'stuck', // in the address or a failed payout, waiting for a refund
   Waiting = 'waiting', // in a quote address that does not meet the quote yet; refunded if it still doesn't at expiry
@@ -321,26 +322,40 @@ export enum TransferStuckReason {
   TokenNotSupported = 'token-not-supported',
   OriginMismatch = 'origin-mismatch',
   BelowMinimum = 'below-minimum',
+  DeliveryFailed = 'delivery-failed',
 }
 
-// One payment into a transfer address.
-export type TransferPayment = {
+type TransferRefundInfo = {
+  refundTxHash?: string; // only on refunded
+  refundChainId?: number; // only on refunded: always the chain paid in
+  refundTokenAddress?: string; // only on refunded: the token paid in, or what a bridge sent back
+};
+
+// One payment into a transfer address. chainId and tokenAddress are what was paid in.
+export type TransferPayment = TransferRefundInfo & {
   chainId: number;
   tokenAddress: string;
   amount: string;
   payerTxHash: string;
-  payoutTxHash?: string; // only on paid-out
-  refundTxHash?: string; // only on refunded
   status: TransferPaymentStatus;
   reason?: TransferStuckReason; // only on stuck and waiting
+  payoutTxHash?: string; // only on paid-out: the tx that paid the recipient
 };
 
-export type TransferAddressPayout = {
-  chainId: number;
-  tokenAddress: string;
-  payoutTxHash: string;
+// One payout whose source tx is mined. origin* is what was paid in; payout* is what the recipient is paid.
+export type TransferAddressPayout = TransferRefundInfo & {
+  originChainId: number;
+  originTokenAddress: string;
+  status: TransferPaymentStatus;
+  reason?: TransferStuckReason;
   payerTxHashes: string[];
+  payoutChainId: number;
+  payoutTokenAddress: string; // the token received once paid-out, else the one requested
+  payoutTxHash?: string; // only on paid-out
+  payoutAmount?: string; // only on paid-out
   excessAmount?: string; // what the payout settled over the quote, refunded to refundTo
+  excessChainId?: number; // the excess is refunded on the chain and in the token paid in
+  excessTokenAddress?: string;
   excessRefundTxHashes?: string[];
 };
 

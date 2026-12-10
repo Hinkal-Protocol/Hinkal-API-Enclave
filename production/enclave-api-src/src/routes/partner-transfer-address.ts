@@ -205,7 +205,7 @@ router.get(
         return;
       }
 
-      res.status(200).json({ success: true, ...(await getTransferPayments(network, address, binding.creatorAddress)) });
+      res.status(200).json({ success: true, ...(await getTransferPayments(network, address, binding)) });
     } catch (error) {
       Logger.error('[/partner/transfer-address/status] error:', error);
       const { status, message } = resolveRouteError(error);

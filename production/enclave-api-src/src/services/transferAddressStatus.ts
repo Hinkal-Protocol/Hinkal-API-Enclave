@@ -17,8 +17,10 @@ import { TransferPayoutModel } from '../models/TransferPayoutSchema';
 import { TransferRefundModel } from '../models/TransferRefundSchema';
 import {
   ChainVaultArrival,
-  PayoutOutcome,
+  ReceiveVaultBinding,
   TransferAddressPayout,
+  TransferBridgeDelivery,
+  TransferBridgeDeliveryStatus,
   TransferPayment,
   TransferPayments,
   TransferPaymentSources,
@@ -30,6 +32,7 @@ import {
 import { loadTransferQuote } from '../utils/transferQuoteRecord';
 import { hinkalInitializerService } from './hinkalInitializerService';
 import { toVaultKey } from './receiveVaultBinding';
+import { resolveBridgeDelivery } from './transferBridgeDelivery';
 import { resolvePayoutOutcome } from './transferPayout';
 import { quoteHoldReason } from './transferQuoteEnforcement';
 
@@ -71,24 +74,65 @@ const loadVaultBlockedFunds = (
     );
   });
 
+type PayoutState = Pick<
+  TransferPayment,
+  'status' | 'reason' | 'payoutTxHash' | 'refundTxHash' | 'refundChainId' | 'refundTokenAddress'
+>;
+
+// Refunds always go back on the chain paid in.
+const refundedState = (chainId: number, tokenAddress: string, refundTxHash: string | undefined): PayoutState => ({
+  status: TransferPaymentStatus.Refunded,
+  ...(refundTxHash && { refundTxHash }),
+  refundChainId: chainId,
+  refundTokenAddress: registryTokenAddress(chainId, tokenAddress),
+});
+
+// A mined payout has paid the recipient only once its bridge or swap, if any, delivered.
+const minedPayoutStateOf = (sourceTxHash: string, delivery: TransferBridgeDelivery | undefined): PayoutState => {
+  switch (delivery?.status) {
+    case undefined:
+      return { status: TransferPaymentStatus.PaidOut, payoutTxHash: sourceTxHash };
+    case TransferBridgeDeliveryStatus.Delivered:
+      return {
+        status: TransferPaymentStatus.PaidOut,
+        ...(delivery.destinationTxHash && { payoutTxHash: delivery.destinationTxHash }),
+      };
+    case TransferBridgeDeliveryStatus.Pending:
+      return { status: TransferPaymentStatus.Delivering };
+    default:
+      return { status: TransferPaymentStatus.Stuck, reason: TransferStuckReason.DeliveryFailed };
+  }
+};
+
+const payoutStateOf = (payout: TransferPayout, { outcomes, deliveries }: TransferPaymentSources): PayoutState => {
+  const outcome = outcomes.get(payout.settleTxHash);
+  if (outcome?.state === 'paid-out')
+    return minedPayoutStateOf(outcome.payoutTxHash, deliveries.get(payout.settleTxHash));
+  if (outcome?.state === 'refunded')
+    return refundedState(
+      payout.chainId,
+      payout.bridge?.refundTokenAddress ?? payout.tokenAddress,
+      outcome.refundTxHash,
+    );
+  if (outcome?.state === 'failed')
+    return { status: TransferPaymentStatus.Stuck, reason: TransferStuckReason.PayoutFailed };
+  return { status: TransferPaymentStatus.Processing };
+};
+
 const paymentOf = (
   arrival: ChainVaultArrival,
   vaultAddress: string,
-  { payouts, outcomes, refunds, blockedFunds }: TransferPaymentSources,
+  sources: TransferPaymentSources,
   holdReason?: TransferStuckReason,
-): Pick<TransferPayment, 'status' | 'payoutTxHash' | 'refundTxHash' | 'reason'> => {
+): PayoutState => {
+  const { payouts, outcomes, refunds, blockedFunds } = sources;
   const { chainId, tokenAddress } = arrival;
   const payout = rowOf(payouts, arrival);
-  const outcome = payout && outcomes.get(payout.settleTxHash);
-  if (outcome?.state === 'paid-out')
-    return { status: TransferPaymentStatus.PaidOut, payoutTxHash: outcome.payoutTxHash };
-  if (outcome?.state === 'refunded')
-    return { status: TransferPaymentStatus.Refunded, refundTxHash: outcome.refundTxHash };
-  if (payout && outcome?.state !== 'failed') return { status: TransferPaymentStatus.Processing };
+  if (payout && outcomes.get(payout.settleTxHash)?.state !== 'failed') return payoutStateOf(payout, sources);
 
   // Refunded from the address, or from the note of its failed payout.
   const refund = rowOf(refunds, arrival);
-  if (refund) return { status: TransferPaymentStatus.Refunded, refundTxHash: refund.refundTxHashes[0] };
+  if (refund) return refundedState(chainId, tokenAddress, refund.refundTxHashes[0]);
   if (payout) return { status: TransferPaymentStatus.Stuck, reason: TransferStuckReason.PayoutFailed };
   // Never settled, and the vault scan skips spam and unknown tokens.
   if (!getERC20Token(tokenAddress, chainId))
@@ -108,12 +152,55 @@ const paymentOf = (
   return { status: TransferPaymentStatus.Stuck, reason: STUCK_REASON_BY_BLOCK[blocked.reason] };
 };
 
+// Only payouts whose source tx is mined are listed. A direct withdraw pays in the chain and token paid in; a bridge
+// or swap in the address's destination, or in what the bridge actually delivered.
+const payoutOf = (
+  payout: TransferPayout,
+  sources: TransferPaymentSources,
+  {
+    destinationChainId,
+    destinationTokenAddress,
+  }: Pick<ReceiveVaultBinding, 'destinationChainId' | 'destinationTokenAddress'>,
+): TransferAddressPayout[] => {
+  const outcome = sources.outcomes.get(payout.settleTxHash);
+  if (outcome?.state !== 'paid-out' && outcome?.state !== 'refunded') return [];
+  const { chainId, bridge } = payout;
+  const tokenAddress = registryTokenAddress(chainId, payout.tokenAddress);
+  const state = payoutStateOf(payout, sources);
+  const isPaidOut = state.status === TransferPaymentStatus.PaidOut;
+  const delivery = sources.deliveries.get(payout.settleTxHash);
+  const isBridged = !!bridge && destinationChainId !== undefined && destinationTokenAddress !== undefined;
+  const payoutChainId = isBridged ? destinationChainId : chainId;
+  const requestedToken = isBridged ? destinationTokenAddress : payout.tokenAddress;
+  const receivedToken = isPaidOut ? delivery?.receivedTokenAddress : undefined;
+  const deliveredAmount = bridge ? delivery?.receivedAmount : payout.recipientAmount;
+  const payoutAmount = isPaidOut ? deliveredAmount : undefined;
+
+  return [
+    {
+      originChainId: chainId,
+      originTokenAddress: tokenAddress,
+      ...state,
+      payerTxHashes: payout.payerTxHashes,
+      payoutChainId,
+      payoutTokenAddress: registryTokenAddress(payoutChainId, receivedToken ?? requestedToken),
+      ...(payoutAmount && { payoutAmount }),
+      ...(payout.excessAmount && {
+        excessAmount: payout.excessAmount,
+        excessChainId: chainId,
+        excessTokenAddress: tokenAddress,
+      }),
+      ...(payout.excessRefundTxHashes?.length && { excessRefundTxHashes: payout.excessRefundTxHashes }),
+    },
+  ];
+};
+
 // Every payment into the address on every chain of its network, each with what became of it: the settle that
 // swept it and its payout, a refund that returned it, or the vault it still sits in.
 export const getTransferPayments = async (
   networkType: ReceiveVaultNetwork,
   address: string,
-  creatorAddress: string,
+  { creatorAddress, destinationChainId, destinationTokenAddress }: ReceiveVaultBinding,
 ): Promise<TransferPayments> => {
   const chainIds = receiveVaultChainsForNetwork(networkType);
   const canonicalChainId = getReceiveVaultCanonicalChainId(networkType);
@@ -142,17 +229,30 @@ export const getTransferPayments = async (
       totals.set(unsettledKey(arrival), (totals.get(unsettledKey(arrival)) ?? 0n) + BigInt(arrival.amount)),
     new Map<string, bigint>(),
   );
-  const [outcomeEntries, blockedFunds] = await Promise.all([
+  const [resolved, blockedFunds] = await Promise.all([
     Promise.all(
-      payouts.map(
-        async (payout): Promise<[string, PayoutOutcome]> => [payout.settleTxHash, await resolvePayoutOutcome(payout)],
-      ),
+      payouts.map(async (payout) => {
+        const outcome = await resolvePayoutOutcome(payout);
+        const delivery =
+          outcome.state === 'paid-out' ? await resolveBridgeDelivery(payout, outcome.payoutTxHash) : undefined;
+        return { settleTxHash: payout.settleTxHash, outcome, delivery };
+      }),
     ),
     unaccountedChainIds.length
       ? loadVaultBlockedFunds(creatorAddress, canonicalChainId, vaultAddress, unaccountedChainIds)
       : [],
   ]);
-  const outcomes = new Map(outcomeEntries);
+  const sources: TransferPaymentSources = {
+    payouts,
+    outcomes: new Map(resolved.map(({ settleTxHash, outcome }) => [settleTxHash, outcome])),
+    deliveries: new Map(
+      resolved.flatMap(({ settleTxHash, delivery }): [string, TransferBridgeDelivery][] =>
+        delivery ? [[settleTxHash, delivery]] : [],
+      ),
+    ),
+    refunds,
+    blockedFunds,
+  };
 
   const payments = found.map((arrival) => ({
     chainId: arrival.chainId,
@@ -162,25 +262,14 @@ export const getTransferPayments = async (
     ...paymentOf(
       arrival,
       vaultAddress,
-      { payouts, outcomes, refunds, blockedFunds },
+      sources,
       quote
         ? quoteHoldReason(quote, arrival.chainId, arrival.tokenAddress, unsettled.get(unsettledKey(arrival)) ?? 0n)
         : undefined,
     ),
   }));
-  const paidOut = payouts.flatMap((payout): TransferAddressPayout[] => {
-    const outcome = outcomes.get(payout.settleTxHash);
-    if (outcome?.state !== 'paid-out') return [];
-    return [
-      {
-        chainId: payout.chainId,
-        tokenAddress: registryTokenAddress(payout.chainId, payout.tokenAddress),
-        payoutTxHash: outcome.payoutTxHash,
-        payerTxHashes: payout.payerTxHashes,
-        ...(payout.excessAmount && { excessAmount: payout.excessAmount }),
-        ...(payout.excessRefundTxHashes?.length && { excessRefundTxHashes: payout.excessRefundTxHashes }),
-      },
-    ];
-  });
-  return { payments, payouts: paidOut };
+  return {
+    payments,
+    payouts: payouts.flatMap((payout) => payoutOf(payout, sources, { destinationChainId, destinationTokenAddress })),
+  };
 };
