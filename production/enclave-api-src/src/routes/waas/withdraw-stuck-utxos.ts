@@ -35,7 +35,8 @@ router.post('/waas/withdraw-stuck-utxos', xStampMiddleware, async (req: Request,
       fromAddress,
       parsedChainId,
       async (hinkal) => {
-        return hinkal.withdrawStuckUtxos(token, String(recipientAddress));
+        const withdrawals = await hinkal.withdrawStuckUtxos(token, String(recipientAddress));
+        return withdrawals.map(({ txHash }) => txHash);
       },
       (result) => result,
     );

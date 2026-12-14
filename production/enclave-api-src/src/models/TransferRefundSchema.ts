@@ -10,6 +10,7 @@ const TransferRefundSchema = new Schema<TransferRefund>(
     refundTxHashes: { type: [String], required: true },
     vaultAddress: { type: String },
     payerTxHashes: { type: [String], default: [] },
+    refundAmount: { type: String },
   },
   { timestamps: { createdAt: true, updatedAt: false } },
 );

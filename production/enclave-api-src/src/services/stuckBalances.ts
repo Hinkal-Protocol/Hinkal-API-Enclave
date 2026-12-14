@@ -27,6 +27,7 @@ import {
   recordBridgeRefund,
   recordExcessRefund,
   recordTransferRefund,
+  sumWithdrawals,
 } from './transferRefund';
 import { hinkalInitializerService } from './hinkalInitializerService';
 import { partnerCreatorAddress } from './receiveVaultBinding';
@@ -93,9 +94,9 @@ export const recoverStuckBridgeBalances = async (
   await balances.reduce(async (previous, balance) => {
     await previous;
     try {
-      const txHash = await recoverStuckBridgeBalance(hinkal, balance, recipientAddress);
+      const { txHash, amount } = await recoverStuckBridgeBalance(hinkal, balance, recipientAddress);
       recoveredAmount += balance.balance;
-      if (transferCreatorAddress) recordBridgeRefund(transferCreatorAddress, chainId, balance, txHash);
+      if (transferCreatorAddress) recordBridgeRefund(transferCreatorAddress, chainId, balance, txHash, amount);
     } catch (error) {
       errors.push(getErrorMessage(error));
     }
@@ -141,7 +142,8 @@ const recoverStuckUtxo = async ({
 }: RecoverStuckBalanceParams): Promise<{ txHashes: string[] }> => {
   const token = getERC20Token(tokenAddress, chainId);
   if (!token) throw new HttpError(400, API_ERROR_MESSAGES.TOKEN_NOT_FOUND);
-  return { txHashes: await hinkal.withdrawStuckUtxos(token, recipientAddress, ref) };
+  const withdrawals = await hinkal.withdrawStuckUtxos(token, recipientAddress, ref);
+  return { txHashes: withdrawals.map(({ txHash }) => txHash) };
 };
 
 const recoverStuckBridge = async ({
@@ -381,12 +383,16 @@ export const refundStuckUtxos = async (
   tokenAddress: string,
   refundTo: string,
 ): Promise<{ txHashes: string[] }> => {
-  const result = await recoverStuckUtxo({ hinkal, chainId, tokenAddress, recipientAddress: refundTo, attribution: {} });
+  const token = getERC20Token(tokenAddress, chainId);
+  if (!token) throw new HttpError(400, API_ERROR_MESSAGES.TOKEN_NOT_FOUND);
+  const withdrawals = await hinkal.withdrawStuckUtxos(token, refundTo);
+  const txHashes = withdrawals.map(({ txHash }) => txHash);
   recordTransferRefund(chainId, creatorAddress, tokenAddress, {
     kind: TransferRefundKind.Utxo,
-    refundTxHashes: result.txHashes,
+    refundTxHashes: txHashes,
+    refundAmount: sumWithdrawals(withdrawals),
   });
-  return result;
+  return { txHashes };
 };
 
 // The change exact quotes' payouts left goes to refundTo; the payouts it came from record the refund.
@@ -400,9 +406,9 @@ export const refundChangeUtxos = async (
   const token = getERC20Token(tokenAddress, chainId);
   if (!token) throw new HttpError(400, API_ERROR_MESSAGES.TOKEN_NOT_FOUND);
   const settleTxHashes = await findUnrefundedExcessPayouts(chainId, creatorAddress, tokenAddress);
-  const txHashes = await hinkal.withdrawAllUtxos(token, refundTo, false);
-  recordExcessRefund(chainId, settleTxHashes, txHashes);
-  return { txHashes };
+  const withdrawals = await hinkal.withdrawAllUtxos(token, refundTo, false);
+  recordExcessRefund(chainId, settleTxHashes, withdrawals);
+  return { txHashes: withdrawals.map(({ txHash }) => txHash) };
 };
 
 // Only the requested kind is scanned, so another kind's scan failing cannot block it. Vault funds need one tx per

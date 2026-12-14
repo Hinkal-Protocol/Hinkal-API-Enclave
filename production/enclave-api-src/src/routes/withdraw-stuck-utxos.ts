@@ -32,13 +32,14 @@ router.post(
         return;
       }
 
-      const txHashes = await hinkalInitializerService.withHinkalForAddress(
+      const withdrawals = await hinkalInitializerService.withHinkalForAddress(
         res.locals.address,
         chainId,
         async (hinkal) => {
           return hinkal.withdrawStuckUtxos(token, recipientAddress, ref);
         },
       );
+      const txHashes = withdrawals.map(({ txHash }) => txHash);
 
       res.status(200).json({ success: true, txHashes });
     } catch (error) {

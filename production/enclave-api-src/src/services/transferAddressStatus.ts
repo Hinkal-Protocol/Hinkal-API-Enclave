@@ -19,6 +19,7 @@ import {
   ChainVaultArrival,
   ReceiveVaultBinding,
   TransferAddressPayout,
+  TransferAddressRefund,
   TransferBridgeDelivery,
   TransferBridgeDeliveryStatus,
   TransferPayment,
@@ -195,6 +196,82 @@ const payoutOf = (
   ];
 };
 
+// Rows of one refund, found through each record or payout it covers, become one row with all their payments.
+const addRefundRow = (rows: Map<string, TransferAddressRefund>, [key, row]: [string, TransferAddressRefund]) => {
+  const known = rows.get(key);
+  rows.set(
+    key,
+    known ? { ...known, payerTxHashes: [...new Set([...known.payerTxHashes, ...row.payerTxHashes])] } : row,
+  );
+};
+
+const recordRefundRow = ({
+  chainId,
+  tokenAddress,
+  refundTxHashes,
+  refundAmount,
+  payerTxHashes,
+}: TransferRefund): [string, TransferAddressRefund] => [
+  `${chainId}:${refundTxHashes.join()}`,
+  {
+    chainId,
+    tokenAddress: registryTokenAddress(chainId, tokenAddress),
+    refundTxHashes,
+    ...(refundAmount && { refundAmount }),
+    payerTxHashes,
+  },
+];
+
+// A payout's bridge bounce and excess are each a refund of their own.
+const payoutRefundRows = (payout: TransferPayout): [string, TransferAddressRefund][] => {
+  const { chainId, tokenAddress, settleTxHash, payerTxHashes, bridge, excessRefundTxHashes, excessRefundAmount } =
+    payout;
+  const rows: [string, TransferAddressRefund][] = [];
+  if (bridge?.refunded)
+    rows.push([
+      `${chainId}:${bridge.refundTxHash ?? settleTxHash}`,
+      {
+        chainId,
+        tokenAddress: registryTokenAddress(chainId, bridge.refundTokenAddress ?? tokenAddress),
+        refundTxHashes: bridge.refundTxHash ? [bridge.refundTxHash] : [],
+        ...(bridge.refundAmount && { refundAmount: bridge.refundAmount }),
+        payerTxHashes,
+      },
+    ]);
+  if (excessRefundTxHashes?.length)
+    rows.push([
+      `${chainId}:${excessRefundTxHashes.join()}`,
+      {
+        chainId,
+        tokenAddress: registryTokenAddress(chainId, tokenAddress),
+        refundTxHashes: excessRefundTxHashes,
+        ...(excessRefundAmount && { refundAmount: excessRefundAmount }),
+        payerTxHashes,
+      },
+    ]);
+  return rows;
+};
+
+// One row per refund with its whole amount. Only refunds of this address's payments, in the token paid, are listed;
+// payouts of the partner's other addresses only add the payments they share a refund with.
+const refundsOf = (
+  arrivals: ChainVaultArrival[],
+  refunds: TransferRefund[],
+  payouts: TransferPayout[],
+  otherPayouts: TransferPayout[],
+): TransferAddressRefund[] => {
+  const rows = new Map<string, TransferAddressRefund>();
+  refunds
+    .filter((refund) => arrivals.some((arrival) => rowOf([refund], arrival)))
+    .forEach((refund) => addRefundRow(rows, recordRefundRow(refund)));
+  payouts.flatMap(payoutRefundRows).forEach((entry) => addRefundRow(rows, entry));
+  otherPayouts
+    .flatMap(payoutRefundRows)
+    .filter(([key]) => rows.has(key))
+    .forEach((entry) => addRefundRow(rows, entry));
+  return [...rows.values()];
+};
+
 // Every payment into the address on every chain of its network, each with what became of it: the settle that
 // swept it and its payout, a refund that returned it, or the vault it still sits in.
 export const getTransferPayments = async (
@@ -212,7 +289,12 @@ export const getTransferPayments = async (
       { _id: 0, chainId: 1, payerTxHash: 1, tokenAddress: 1, amount: 1 },
     ).lean<ChainVaultArrival[]>(),
     TransferPayoutModel.find({ chainId: mongoose.trusted({ $in: chainIds }), vaultAddress }).lean(),
-    TransferRefundModel.find({ chainId: mongoose.trusted({ $in: chainIds }), creatorAddress }).lean(),
+    // A vault refund only returns that vault's payments, even when one payer tx paid two of the partner's addresses.
+    TransferRefundModel.find({
+      chainId: mongoose.trusted({ $in: chainIds }),
+      creatorAddress,
+      vaultAddress: mongoose.trusted({ $in: [vaultAddress, null] }),
+    }).lean(),
     loadTransferQuote(networkType, toVaultKey(canonicalChainId, address)),
   ]);
   const unaccounted = found.filter(
@@ -229,7 +311,12 @@ export const getTransferPayments = async (
       totals.set(unsettledKey(arrival), (totals.get(unsettledKey(arrival)) ?? 0n) + BigInt(arrival.amount)),
     new Map<string, bigint>(),
   );
-  const [resolved, blockedFunds] = await Promise.all([
+  // An excess or bounce refund can also cover payouts of the partner's other addresses.
+  const payoutRefundTxHashes = payouts.flatMap(({ bridge, excessRefundTxHashes = [] }) => [
+    ...(bridge?.refundTxHash ? [bridge.refundTxHash] : []),
+    ...excessRefundTxHashes,
+  ]);
+  const [resolved, blockedFunds, refundedPayouts] = await Promise.all([
     Promise.all(
       payouts.map(async (payout) => {
         const outcome = await resolvePayoutOutcome(payout);
@@ -240,6 +327,16 @@ export const getTransferPayments = async (
     ),
     unaccountedChainIds.length
       ? loadVaultBlockedFunds(creatorAddress, canonicalChainId, vaultAddress, unaccountedChainIds)
+      : [],
+    payoutRefundTxHashes.length
+      ? TransferPayoutModel.find({
+          chainId: mongoose.trusted({ $in: chainIds }),
+          creatorAddress,
+          $or: [
+            { 'bridge.refundTxHash': mongoose.trusted({ $in: payoutRefundTxHashes }) },
+            { excessRefundTxHashes: mongoose.trusted({ $in: payoutRefundTxHashes }) },
+          ],
+        }).lean()
       : [],
   ]);
   const sources: TransferPaymentSources = {
@@ -271,5 +368,6 @@ export const getTransferPayments = async (
   return {
     payments,
     payouts: payouts.flatMap((payout) => payoutOf(payout, sources, { destinationChainId, destinationTokenAddress })),
+    refunds: refundsOf(found, refunds, payouts, refundedPayouts),
   };
 };

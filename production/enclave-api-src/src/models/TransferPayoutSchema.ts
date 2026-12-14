@@ -20,6 +20,7 @@ const TransferPayoutBridgeSchema = new Schema<TransferPayoutBridge>(
     refunded: { type: Boolean },
     refundTxHash: { type: String },
     refundTokenAddress: { type: String },
+    refundAmount: { type: String },
   },
   { _id: false },
 );
@@ -38,6 +39,7 @@ const TransferPayoutSchema = new Schema<TransferPayout>(
     recipientAmount: { type: String },
     excessAmount: { type: String },
     excessRefundTxHashes: { type: [String], default: undefined },
+    excessRefundAmount: { type: String },
     error: { type: String },
     deploymentMode: { type: String },
   },

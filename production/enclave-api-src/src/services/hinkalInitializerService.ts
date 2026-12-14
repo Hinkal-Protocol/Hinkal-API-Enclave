@@ -18,6 +18,19 @@ import { isLocalCryptoMode } from '../constants';
 import { runShieldedSpend } from '../utils/shieldedSpendLock';
 
 class HinkalInitializerService {
+  private readonly quoteSignature = ethers.hexlify(ethers.randomBytes(31));
+
+  // Pricing reads only the account keys, to derive throwaway wallets, so no quote needs the partner account.
+  async withQuoteHinkal<T>(callback: (hinkal: Hinkal<unknown>) => Promise<T>): Promise<T> {
+    const hinkal = new Hinkal<unknown>({ useFileCache: true, generateProofRemotely: isLocalCryptoMode });
+    hinkal.initUserKeysWithSignature(this.quoteSignature);
+    try {
+      return await callback(hinkal);
+    } finally {
+      hinkal.destroy();
+    }
+  }
+
   async withHinkalForAddress<T>(
     ethereumAddress: string,
     chainId: number,
@@ -28,6 +41,24 @@ class HinkalInitializerService {
       return await callback(hinkal);
     } finally {
       hinkal.destroy();
+    }
+  }
+
+  async withPendingHinkalForAddress<T>(
+    ethereumAddress: string,
+    chainId: number,
+    callback: (hinkal: Promise<Hinkal<unknown>>) => Promise<T>,
+  ): Promise<T> {
+    const hinkal = this.initalizeHinkalForAddress(ethereumAddress, chainId);
+    // The callback awaits it later; until then a failed init must not count as an unhandled rejection.
+    hinkal.catch(() => undefined);
+    try {
+      return await callback(hinkal);
+    } finally {
+      hinkal.then(
+        (instance) => instance.destroy(),
+        () => undefined,
+      );
     }
   }
 

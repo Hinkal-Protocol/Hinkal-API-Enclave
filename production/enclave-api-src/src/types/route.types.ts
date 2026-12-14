@@ -359,7 +359,20 @@ export type TransferAddressPayout = TransferRefundInfo & {
   excessRefundTxHashes?: string[];
 };
 
-export type TransferPayments = { payments: TransferPayment[]; payouts: TransferAddressPayout[] };
+// One refund to refundTo. It can return payments of several of the partner's addresses, so its amount is its total.
+export type TransferAddressRefund = {
+  chainId: number;
+  tokenAddress: string;
+  refundTxHashes: string[];
+  refundAmount?: string; // what reached refundTo after fees
+  payerTxHashes: string[]; // every payment it returned, or whose payout's excess or bounce it returned
+};
+
+export type TransferPayments = {
+  payments: TransferPayment[];
+  payouts: TransferAddressPayout[];
+  refunds: TransferAddressRefund[];
+};
 
 export type TransferAddressStatusResponse = ({ success: true } & TransferPayments) | FailedResponse;
 

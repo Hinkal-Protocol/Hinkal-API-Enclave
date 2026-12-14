@@ -5,6 +5,7 @@ import {
   API_ERROR_MESSAGES,
   ERC20Token,
   getReceiveVaultCanonicalChainId,
+  IHinkal,
   isNativePlaceholderAddress,
   isTronLike,
   isValidAddressForChain,
@@ -12,6 +13,7 @@ import {
   receiveVaultChainsForNetwork,
   ReceiveVaultNetwork,
   receiveVaultNetworkOf,
+  ReceiveVaultRecord,
 } from '@hinkal/common';
 import { getERC20Token } from '@hinkal/erc20-registry';
 import {
@@ -30,7 +32,7 @@ import { parseQuoteAmount, parseSlippagePercentage, resolveQuoteExpiry } from '.
 import { lockFeeStructure, saveTransferQuote } from '../utils/transferQuoteRecord';
 import { hinkalInitializerService } from './hinkalInitializerService';
 import { createTransferAddress, partnerCreatorAddress, resolveTransferTarget, toVaultKey } from './receiveVaultBinding';
-import { priceTransferQuote } from './transferQuote';
+import { priceTransferQuote, resolveTransferQuoteSlippage } from './transferQuote';
 
 type ParsedTransferQuoteRequest = {
   preview: boolean;
@@ -175,45 +177,70 @@ const echoRequest = (
 const signQuote = ({ quoteId, issuedAt, request, quote }: UnsignedTransferQuote): string =>
   signResponseBody(JSON.stringify({ quoteId, issuedAt, request, quote }));
 
-type QuotedAddressParams = {
+type QuoteAddressParams = {
+  hinkal: Promise<IHinkal>;
   parsed: ParsedTransferQuoteRequest;
   partner: TransferQuotePartner;
-  keyId: string;
   creatorAddress: string;
   target: TransferTarget;
-  pricing: TransferQuotePricing;
-  unsigned: UnsignedTransferQuote;
+  slippage: Promise<number>;
 };
 
-const createQuotedAddress = async ({
+const createQuoteAddress = async ({
+  hinkal,
   parsed,
   partner,
-  keyId,
   creatorAddress,
   target,
-  pricing,
-  unsigned,
-}: QuotedAddressParams): Promise<IssuedTransferQuote> => {
-  const chainId = getReceiveVaultCanonicalChainId(parsed.networkType);
-  const record = await createTransferAddress({
-    chainId,
+  slippage,
+}: QuoteAddressParams): Promise<ReceiveVaultRecord> => {
+  const slippagePercentage = await slippage;
+  return createTransferAddress({
+    chainId: getReceiveVaultCanonicalChainId(parsed.networkType),
     creatorAddress,
-    target: {
-      ...target,
-      bridge: target.bridge && { ...target.bridge, slippagePercentage: pricing.slippagePercentage },
-    },
+    target: { ...target, bridge: target.bridge && { ...target.bridge, slippagePercentage } },
     variableRate: partner.variableRate,
     attribution: partner.attribution,
     trackedRef: partner.trackedRef,
     refundTo: parsed.refundTo,
+    expiresAt: parsed.expiresAt,
+    hinkal: await hinkal,
   });
-  const vaultAddress = toVaultKey(chainId, record.vaultAddress);
+};
+
+// A bound address without its quote record would settle freely, so it is closed before the request fails.
+const closeUnquotedAddress = (vaultAddress: string): Promise<unknown> =>
+  expireReceiveVault(vaultAddress, Math.floor(Date.now() / 1000)).catch((err) =>
+    Logger.error(`[/partner/transfer-quote] could not close ${vaultAddress} after a failed quote:`, err),
+  );
+
+type QuotedAddressParams = {
+  parsed: ParsedTransferQuoteRequest;
+  keyId: string;
+  record: ReceiveVaultRecord;
+  pricing: TransferQuotePricing;
+  unsigned: UnsignedTransferQuote;
+};
+
+const finishQuotedAddress = async ({
+  parsed,
+  keyId,
+  record,
+  pricing,
+  unsigned,
+}: QuotedAddressParams): Promise<IssuedTransferQuote> => {
+  const vaultAddress = toVaultKey(getReceiveVaultCanonicalChainId(parsed.networkType), record.vaultAddress);
+  const registeredExpiry = Number(record.expiry);
 
   try {
     const quote: PartnerTransferQuote = {
       ...unsigned.quote,
       transferAddress: record.vaultAddress,
-      expiresAt: await expireReceiveVault(vaultAddress, parsed.expiresAt),
+      // A henclave that ignored expiresAt at registration still needs the separate call.
+      expiresAt:
+        registeredExpiry <= parsed.expiresAt
+          ? registeredExpiry
+          : await expireReceiveVault(vaultAddress, parsed.expiresAt),
     };
     const signature = signQuote({ ...unsigned, quote });
     await saveTransferQuote({
@@ -235,10 +262,7 @@ const createQuotedAddress = async ({
     });
     return { ...unsigned, quote, signature };
   } catch (error) {
-    // A bound address without its quote record would settle freely, so close it before failing.
-    await expireReceiveVault(vaultAddress, Math.floor(Date.now() / 1000)).catch((err) =>
-      Logger.error(`[/partner/transfer-quote] could not close ${vaultAddress} after a failed save:`, err),
-    );
+    await closeUnquotedAddress(vaultAddress);
     throw error;
   }
 };
@@ -254,26 +278,57 @@ export const issueTransferQuote = async (
   if (!keyId) throw new Error('partner keyId missing after requirePartnerKeyMiddleware');
   const creatorAddress = partnerCreatorAddress(parsed.networkType, keyId, parsed.refundTo);
 
-  const pricing = await hinkalInitializerService.withHinkalForAddress(creatorAddress, parsed.originChainId, (hinkal) =>
-    priceTransferQuote(hinkal, {
-      mode: parsed.mode,
-      originToken: parsed.originToken,
-      destinationToken: parsed.destinationToken,
-      amount: parsed.amount,
-      recipientAddress: target.recipientAddress,
-      refundTo: parsed.refundTo,
-      slippagePercentage,
-      variableRate: partner.variableRate,
-    }),
-  );
-
-  const unsigned: UnsignedTransferQuote = {
+  const pricingParams = {
+    mode: parsed.mode,
+    originToken: parsed.originToken,
+    destinationToken: parsed.destinationToken,
+    amount: parsed.amount,
+    recipientAddress: target.recipientAddress,
+    refundTo: parsed.refundTo,
+    slippagePercentage,
+    variableRate: partner.variableRate,
+  };
+  const unsignedQuote = (pricing: TransferQuotePricing): UnsignedTransferQuote => ({
     quoteId: randomUUID(),
     issuedAt: Math.floor(Date.now() / 1000),
     request: echoRequest(parsed, target, pricing),
     quote: { ...pricing.amounts, acceptedChainIds: target.acceptedChainIds },
-  };
-  if (parsed.preview) return { ...unsigned, signature: signQuote(unsigned) };
+  });
 
-  return createQuotedAddress({ parsed, partner, keyId, creatorAddress, target, pricing, unsigned });
+  const slippage = resolveTransferQuoteSlippage(pricingParams);
+  slippage.catch(() => undefined);
+  if (parsed.preview) {
+    const pricing = await hinkalInitializerService.withQuoteHinkal((hinkal) =>
+      priceTransferQuote(hinkal, slippage, pricingParams),
+    );
+    const unsigned = unsignedQuote(pricing);
+    return { ...unsigned, signature: signQuote(unsigned) };
+  }
+
+  return hinkalInitializerService.withPendingHinkalForAddress(creatorAddress, parsed.originChainId, (hinkal) =>
+    hinkalInitializerService.withQuoteHinkal(async (quoteHinkal) => {
+      // The address needs only the slippage, so it is created while the route is priced.
+      const [priced, created] = await Promise.allSettled([
+        priceTransferQuote(quoteHinkal, slippage, pricingParams),
+        createQuoteAddress({ hinkal, parsed, partner, creatorAddress, target, slippage }),
+      ]);
+      if (priced.status === 'rejected') {
+        if (created.status === 'fulfilled') {
+          await closeUnquotedAddress(
+            toVaultKey(getReceiveVaultCanonicalChainId(parsed.networkType), created.value.vaultAddress),
+          );
+        }
+        throw priced.reason;
+      }
+      if (created.status === 'rejected') throw created.reason;
+
+      return finishQuotedAddress({
+        parsed,
+        keyId,
+        record: created.value,
+        pricing: priced.value,
+        unsigned: unsignedQuote(priced.value),
+      });
+    }),
+  );
 };

@@ -12,6 +12,7 @@ import {
   getOrCreateMapValue,
   getReceiveVaultCanonicalChainId,
   HttpError,
+  IHinkal,
   isNativePlaceholderAddress,
   isSolanaLike,
   isTronLike,
@@ -197,6 +198,8 @@ export const createTransferAddress = async ({
   attribution: { ref, keyId, partnerFeeBps },
   trackedRef,
   refundTo,
+  expiresAt,
+  hinkal,
 }: CreateTransferAddressParams): Promise<ReceiveVaultRecord> => {
   const stored: StoredReceiveVaultBinding = {
     recipientAddress,
@@ -209,14 +212,15 @@ export const createTransferAddress = async ({
   const binding = {
     fields: await transformFields({ ...stored }, encryptField),
     signHeaders: signHeadersFor(API_CONFIG.ROUTES.registerReceiveVault),
+    ...(expiresAt !== undefined && { expiresAt }),
   };
   const mutex = getOrCreateMapValue(creationLocks, creatorAddress, () => new Mutex());
   try {
-    return await mutex.runExclusive(() =>
-      hinkalInitializerService.withHinkalForAddress(creatorAddress, chainId, (hinkal) =>
-        hinkal.createReceiveAddress(receiveVaultNetworkOf(chainId), true, binding, trackedRef),
-      ),
-    );
+    return await mutex.runExclusive(async () => {
+      const create = (instance: IHinkal) =>
+        instance.createReceiveAddress(receiveVaultNetworkOf(chainId), true, binding, trackedRef);
+      return hinkal ? create(hinkal) : hinkalInitializerService.withHinkalForAddress(creatorAddress, chainId, create);
+    });
   } catch (error) {
     // A concurrent request for the same account registered this index first, under its own binding.
     if ((error as { response?: { status?: number } }).response?.status === 409) {

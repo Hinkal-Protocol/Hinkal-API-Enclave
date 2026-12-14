@@ -2,6 +2,7 @@ import {
   DepositAndBridgeQuote,
   ERC20Token,
   FeeStructure,
+  IHinkal,
   ReceiveVaultBlockedFund,
   ReceiveVaultNetwork,
   ReceiveVaultRecord,
@@ -55,6 +56,8 @@ export type CreateTransferAddressParams = {
   attribution: ReferralAttribution;
   trackedRef?: string;
   refundTo?: string;
+  expiresAt?: number;
+  hinkal?: IHinkal;
 };
 
 // An API-key address the keeper found funds in recently, and the chains it found them on.
@@ -103,6 +106,7 @@ export interface TransferPayoutBridge extends Partial<TransferBridgeDelivery> {
   refunded?: boolean;
   refundTxHash?: string;
   refundTokenAddress?: string;
+  refundAmount?: string; // what reached refundTo after fees, shared by every payout of one NEAR bounce
 }
 
 // LI.FI's status of a bridge by its source tx. DONE with REFUNDED means the funds went back, not to the recipient;
@@ -127,6 +131,7 @@ export interface TransferPayout {
   recipientAmount?: string; // direct withdraw only: what the recipient gets
   excessAmount?: string;
   excessRefundTxHashes?: string[];
+  excessRefundAmount?: string; // what the change refund paid refundTo, shared by the payouts it refunded together
   error?: string;
   deploymentMode?: string;
   createdAt: Date;
@@ -183,13 +188,14 @@ export interface TransferRefund {
   refundTxHashes: string[];
   vaultAddress?: string;
   payerTxHashes: string[];
+  refundAmount?: string; // what reached refundTo after fees
   createdAt: Date;
 }
 
 // What a refund that just went out returned: a vault refund one tx from one address, a note refund its txs.
 export type TransferRefundRecord =
   | { kind: TransferRefundKind.Vault; vaultAddress: string; refundTxHash: string }
-  | { kind: TransferRefundKind.Utxo; refundTxHashes: string[] };
+  | { kind: TransferRefundKind.Utxo; refundTxHashes: string[]; refundAmount?: bigint };
 
 export type ChainVaultArrival = VaultArrival & { chainId: number };
 

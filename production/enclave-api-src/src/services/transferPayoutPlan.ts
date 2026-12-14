@@ -14,11 +14,13 @@ import {
   getLifiBridgeFees,
   IHinkal,
   isSolanaLike,
+  LifiTimingStrategies,
   THROWN_ERROR_MESSAGES,
 } from '@hinkal/common';
 import { getERC20Token } from '@hinkal/erc20-registry';
 import { getDepositAndWithdrawFeeStructure } from '../utils/depositAndWithdrawHelpers';
 import { lockedPayoutFee } from '../utils/transferQuoteRecord';
+import { TRANSFER_QUOTE_LIFI_TIMING } from '../constants/transferQuote.constants';
 import {
   BridgeRoute,
   DepositAndWithdrawRecipient,
@@ -62,6 +64,7 @@ export const quoteBridge = (
   route: BridgeRoute,
   amount: bigint,
   slippagePercent: number | undefined,
+  lifiTiming?: LifiTimingStrategies,
 ): Promise<DepositAndBridgeQuote> =>
   getDepositAndBridgeQuote(
     hinkal,
@@ -70,6 +73,8 @@ export const quoteBridge = (
     [amount],
     [route.recipientAddress],
     slippagePercent,
+    undefined,
+    lifiTiming,
   );
 
 export const bridgeRouteParams = (route: BridgeRoute, slippagePercent: number): BridgeRouteParams => ({
@@ -203,8 +208,9 @@ const planBridge = async (
 ): Promise<PayoutPlan> => {
   const route = bridgeRouteOf(target, bridge);
   const { slippagePercentage } = bridge;
+  const lifiTiming = target.quote ? TRANSFER_QUOTE_LIFI_TIMING : undefined;
 
-  const probeQuote = await quoteBridge(hinkal, route, spend, slippagePercentage);
+  const probeQuote = await quoteBridge(hinkal, route, spend, slippagePercentage, lifiTiming);
   const probe = await netAfterBridgeFee(hinkal, route, probeQuote, spend);
   if (probe.net <= 0n) throw new Error(THROWN_ERROR_MESSAGES.INSUFFICIENT_BALANCE_TO_COVER_FEE);
 
@@ -213,7 +219,7 @@ const planBridge = async (
       ? slippagePercentage
       : slippageWithinFloor(slippagePercentage, (probeQuote.expectedAmounts[0] * probe.net) / spend, minReceive);
   const quote = await quoteWithinFloor(
-    (slippage) => quoteBridge(hinkal, route, probe.net, slippage),
+    (slippage) => quoteBridge(hinkal, route, probe.net, slippage, lifiTiming),
     slippagePercentage,
     firstSlippage,
     minReceive,
@@ -242,14 +248,18 @@ const planReceiveExactBridge = async (
   const { note, quote: transferQuote } = target;
   const route = bridgeRouteOf(target, bridge);
   const slippagePercentage = bridge.slippagePercentage ?? transferQuote?.terms.slippagePercentage ?? 0;
-  const required = await getBridgeRouteRequiredInput(bridgeRouteParams(route, slippagePercentage), receive);
+  const required = await getBridgeRouteRequiredInput(
+    bridgeRouteParams(route, slippagePercentage),
+    receive,
+    TRANSFER_QUOTE_LIFI_TIMING,
+  );
   const quotedNote = transferQuote ? BigInt(transferQuote.terms.noteAmount) : note;
   const spendWholeNote = () => planBridge(hinkal, target, bridge, note < quotedNote ? note : quotedNote, receive);
   const input = plusSlippage(required, toSlippageBps(slippagePercentage));
   let quote: DepositAndBridgeQuote;
   try {
     quote = await quoteWithinFloor(
-      (slippage) => quoteBridge(hinkal, route, input, slippage),
+      (slippage) => quoteBridge(hinkal, route, input, slippage, TRANSFER_QUOTE_LIFI_TIMING),
       slippagePercentage,
       slippagePercentage,
       receive,
