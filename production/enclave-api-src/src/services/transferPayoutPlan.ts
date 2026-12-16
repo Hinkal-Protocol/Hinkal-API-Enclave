@@ -162,8 +162,18 @@ const slippageWithinFloor = (maxSlippage: number | undefined, expectedReceive: b
   return Math.min(maxSlippage ?? headroomPercent, headroomPercent);
 };
 
-// Quotes at firstSlippage. If that quote's price leaves less room above minReceive than firstSlippage, quotes again
-// with the slippage that fits, and fails if the new price leaves less room than that.
+const FLOOR_RETRY_ATTEMPTS = 3;
+const FLOOR_RETRY_SLIPPAGE_SHARE = 0.8;
+
+// Room is measured in whole bps, so the retry is too and stays at least 1 bp below it, leaving the next quote that
+// bp to drop by.
+const retrySlippageBps = (room: number): number => {
+  const roomBps = Math.floor(room * 100 + 1e-9);
+  return Math.min(Math.floor(roomBps * FLOOR_RETRY_SLIPPAGE_SHARE), roomBps - 1);
+};
+
+// A quote is taken only if its price leaves at least the slippage it was quoted with above minReceive. Otherwise it
+// re-quotes with part of the room that price left, so a small move between quotes still fits.
 const quoteWithinFloor = async (
   quoteWithSlippage: (slippage: number | undefined) => Promise<DepositAndBridgeQuote>,
   maxSlippage: number | undefined,
@@ -173,14 +183,21 @@ const quoteWithinFloor = async (
   const firstQuote = await quoteWithSlippage(firstSlippage);
   if (minReceive === undefined) return firstQuote;
 
-  const fittingSlippage = slippageWithinFloor(maxSlippage, firstQuote.expectedAmounts[0], minReceive);
-  const firstQuoteFits = firstSlippage !== undefined && fittingSlippage >= firstSlippage;
-  if (firstQuoteFits) return firstQuote;
+  const fitOrRetry = async (
+    quote: DepositAndBridgeQuote,
+    slippage: number | undefined,
+    retriesLeft: number,
+  ): Promise<DepositAndBridgeQuote> => {
+    const fittingSlippage = slippageWithinFloor(maxSlippage, quote.expectedAmounts[0], minReceive);
+    if (slippage !== undefined && fittingSlippage >= slippage) return quote;
+    // NEAR applies at least 1 bp, so a quote without a bp to spare can't be retried within the floor.
+    const retryBps = retrySlippageBps(fittingSlippage);
+    if (retriesLeft === 0 || retryBps < 1) throw new Error(THROWN_ERROR_MESSAGES.TRANSFER_QUOTE_NOT_MET);
+    const retrySlippage = retryBps / 100;
+    return fitOrRetry(await quoteWithSlippage(retrySlippage), retrySlippage, retriesLeft - 1);
+  };
 
-  const retryQuote = await quoteWithSlippage(fittingSlippage);
-  const retryHeadroom = slippageWithinFloor(undefined, retryQuote.expectedAmounts[0], minReceive);
-  if (retryHeadroom < fittingSlippage) throw new Error(THROWN_ERROR_MESSAGES.TRANSFER_QUOTE_NOT_MET);
-  return retryQuote;
+  return fitOrRetry(firstQuote, firstSlippage, FLOOR_RETRY_ATTEMPTS);
 };
 
 const destinationTokenOf = ({ destinationChainId, destinationTokenAddress }: TransferBridge): ERC20Token => {

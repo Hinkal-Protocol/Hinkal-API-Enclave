@@ -5,10 +5,9 @@ import {
   THROWN_ERROR_MESSAGES,
 } from '@hinkal/common';
 import { LoadedTransferQuote } from '../types';
-import { expireReceiveVault } from '../utils/receiveVaultHenclaveCalls';
 import { lockedSettleFee } from '../utils/transferQuoteRecord';
 import { hinkalInitializerService } from './hinkalInitializerService';
-import { loadBinding, toVaultKey } from './receiveVaultBinding';
+import { loadBinding } from './receiveVaultBinding';
 import { payoutTargetOf, planPayout } from './transferPayoutPlan';
 import { loadVaultQuote, quoteHoldReason } from './transferQuoteEnforcement';
 
@@ -43,7 +42,7 @@ const canPayOutQuote = async (
 };
 
 // A balance that meets the quote settles only if its payout can still meet it. When the price moved too far, the
-// address is closed instead, so the refund sweep returns the payment from the address before anything is spent.
+// payment stays in the address and is priced again next poll; if it never fits, the expiry refund returns it.
 // flatFee is the settle fee the quote locked, for the keeper to charge instead of today's.
 export const shouldSettleQuoteVault = async (
   chainId: number,
@@ -53,6 +52,7 @@ export const shouldSettleQuoteVault = async (
 ): Promise<{ settle: boolean; flatFee?: bigint }> => {
   const quote = await loadVaultQuote(chainId, vaultAddress);
   if (!quote) return { settle: true };
+  if (quote.expiresAt <= Math.floor(Date.now() / 1000)) return { settle: false };
   if (quoteHoldReason(quote, chainId, tokenAddress, balance) !== undefined) return { settle: false };
   const locked = lockedSettleFee(quote);
   const flatFee =
@@ -68,7 +68,6 @@ export const shouldSettleQuoteVault = async (
     return { settle: true, flatFee: locked };
   }
 
-  await expireReceiveVault(toVaultKey(chainId, vaultAddress), Math.floor(Date.now() / 1000));
-  Logger.log(`[transfer-quote] ${vaultAddress} on ${chainId} can no longer meet its quote; closed for refund`);
+  Logger.log(`[transfer-quote] ${vaultAddress} on ${chainId} can't meet its quote now; held until next poll`);
   return { settle: false };
 };
