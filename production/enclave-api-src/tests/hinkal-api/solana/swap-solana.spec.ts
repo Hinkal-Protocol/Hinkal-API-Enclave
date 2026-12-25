@@ -1,19 +1,27 @@
 import {
+  BalanceResponse,
   caseInsensitiveEqual,
   ENCLAVE_API_URL,
+  ENCLAVE_SWAP_VARIABLE_RATE,
+  EnclaveSessionAuthFields,
   ExternalActionId,
   getAmountInWei,
-  getERC20Token,
-  HINKAL_SWAP_VARIABLE_RATE,
+  GetSwapDataResponse,
   httpClient,
+  sessionQueryParams,
+  TxHashResponse,
   waitForTransactionConfirmation,
 } from '@hinkal/common';
-import { buildSolanaSwapAuthFields, createEnclaveSolanaSession } from '../../utils/enclaveSolanaAuthHelper';
-import { type EnclaveAuthFields, toEnclaveAuthQueryParams } from '../../utils/enclaveAuthHelper';
-import { fetchFeeStructure } from '../../utils/fetchFeeStructureSolana';
+import { getERC20Token } from '@hinkal/erc20-registry';
+import {
+  buildAuthPostSolana,
+  buildSolanaSwapAuthFields,
+  createEnclaveSolanaSession,
+} from '../../utils/enclaveSolanaAuthHelper';
+import { requestSignatureGetHeader } from '../../utils/enclaveAuthHelper';
+import { fetchFee } from '../../utils/fetchFeeSolana';
 import { SOLANA_MAINNET_CHAIN_ID, SOLANA_MAINNET_USDC_ADDRESS } from '../../utils/solanaTestConstants';
 import { getEnclaveSolanaTestWallet, type SolanaTestWallet } from '../../utils/solanaTestWallet';
-import { BalanceResponse, GetSwapDataResponse, TxHashResponse } from '../../../types';
 
 const SOLANA_MAINNET_USDT_ADDRESS = 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB';
 const CHAIN_ID = SOLANA_MAINNET_CHAIN_ID;
@@ -25,29 +33,35 @@ beforeAll(() => {
   wallet = getEnclaveSolanaTestWallet();
 });
 
-const getPrivateBalanceForToken = async (tokenAddress: string, authFields: EnclaveAuthFields): Promise<bigint> => {
-  const params = new URLSearchParams(toEnclaveAuthQueryParams(authFields, wallet.address, CHAIN_ID));
-  const response = await httpClient.get<BalanceResponse>(`${ENCLAVE_API_URL}/balance?${params}`);
+const getPrivateBalanceForToken = async (
+  tokenAddress: string,
+  authFields: EnclaveSessionAuthFields,
+): Promise<bigint> => {
+  const params = new URLSearchParams(sessionQueryParams(authFields, CHAIN_ID));
+  const queryString = params.toString();
+  const headers = requestSignatureGetHeader(authFields, '/balance', queryString);
+  const response = await httpClient.get<BalanceResponse>(`${ENCLAVE_API_URL}/balance?${queryString}`, { headers });
   if (response.success === false) throw new Error(response.error);
   return BigInt(response.balances.find((b) => caseInsensitiveEqual(b.tokenAddress, tokenAddress))?.balance ?? '0');
 };
 
 const fetchSolanaSwapData = async (
-  authFields: EnclaveAuthFields,
+  authFields: EnclaveSessionAuthFields,
   inputTokenAddress: string,
   outputTokenAddress: string,
   amount: string,
 ): Promise<Extract<GetSwapDataResponse, { success: true }>> => {
   const params = new URLSearchParams({
-    signature: authFields.signature,
-    nonce: authFields.nonce,
-    address: wallet.address,
-    chainId: CHAIN_ID.toString(),
+    ...sessionQueryParams(authFields, CHAIN_ID),
     inputTokenAddress,
     outputTokenAddress,
     amount,
   });
-  const response = await httpClient.get<GetSwapDataResponse>(`${ENCLAVE_API_URL}/get-swap-data?${params}`);
+  const queryString = params.toString();
+  const headers = requestSignatureGetHeader(authFields, '/get-swap-data', queryString);
+  const response = await httpClient.get<GetSwapDataResponse>(`${ENCLAVE_API_URL}/get-swap-data?${queryString}`, {
+    headers,
+  });
   if (response.success === false) throw new Error(response.error);
   return response;
 };
@@ -94,33 +108,34 @@ describe('Solana swap routes', () => {
     const inSwapAmountWei = getAmountInWei(inSwapToken, SWAP_INPUT_AMOUNT);
     const tokenAddresses = [SOLANA_MAINNET_USDC_ADDRESS, SOLANA_MAINNET_USDT_ADDRESS];
 
-    const feeStructure = await fetchFeeStructure(
+    const feeAmount = await fetchFee(
       wallet,
       SOLANA_MAINNET_USDT_ADDRESS,
       tokenAddresses,
       ExternalActionId.Okx,
       authFields,
-      HINKAL_SWAP_VARIABLE_RATE,
+      ENCLAVE_SWAP_VARIABLE_RATE,
       [inSwapAmountWei, -BigInt(quotedOutSwapAmount)],
       SOLANA_MAINNET_USDC_ADDRESS,
     );
 
-    const txData = {
+    const txParams = {
       chainId: CHAIN_ID,
       tokenAddresses,
       amounts: [(-inSwapAmountWei).toString(), quotedOutSwapAmount],
-    };
-
-    const swapAuthFields = buildSolanaSwapAuthFields(wallet, txData);
-
-    const response = await httpClient.post<TxHashResponse>(`${ENCLAVE_API_URL}/swap`, {
-      ...swapAuthFields,
-      address: wallet.address,
-      ...txData,
       externalActionId,
       swapData,
-      feeStructure,
-    });
+      feeAmount,
+    };
+    const { body, headers } = buildAuthPostSolana(authFields, CHAIN_ID, '/swap', txParams, () =>
+      buildSolanaSwapAuthFields(authFields, wallet, txParams),
+    );
+
+    const response = await httpClient.post<TxHashResponse>(
+      `${ENCLAVE_API_URL}/swap`,
+      body,
+      headers ? { headers } : undefined,
+    );
 
     const { txHash } = response as Extract<TxHashResponse, { success: true }>;
     expect(txHash).toBeDefined();

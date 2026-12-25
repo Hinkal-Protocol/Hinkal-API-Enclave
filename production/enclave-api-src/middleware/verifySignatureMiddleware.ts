@@ -1,34 +1,24 @@
 import { NextFunction, Request, Response } from 'express';
-import {
-  getSessionAccess,
-  parseSignatureRequest,
-  validateExistingSessionOrRespond,
-  verifyEnclaveSessionSignature,
-} from './signatureMiddlewareUtils';
+import { verifyRequestSignatureSession } from '../utils/requestSignatureUtils';
+import { consumeRequestNonceOrRespond } from './signatureMiddlewareUtils';
 
-export const verifySignatureMiddleware = async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const parsed = parseSignatureRequest({ ...req.query, ...req.body } as Record<string, unknown>);
-    if (parsed.ok === false) {
-      res.status(400).json({ error: parsed.error });
-      return;
+const createVerifySignatureMiddleware =
+  ({ consumeNonce }: { consumeNonce: boolean }) =>
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const isPost = req.method === 'POST';
+      const payload = isPost
+        ? ((req as Request & { rawBody?: string }).rawBody ?? '')
+        : (req.originalUrl.split('?')[1] ?? '');
+      const session = await verifyRequestSignatureSession(req, res, false, payload);
+      if (!session) return;
+      if (consumeNonce && !(await consumeRequestNonceOrRespond(req, res))) return;
+      res.locals.address = session.address;
+      next();
+    } catch {
+      res.status(401).json({ error: 'Request signature verification failed' });
     }
+  };
 
-    const request = parsed.value;
-    const session = await validateExistingSessionOrRespond(request, res);
-    if (!session) {
-      return;
-    }
-
-    const isValid = await verifyEnclaveSessionSignature(request, getSessionAccess(session));
-
-    if (!isValid) {
-      res.status(401).json({ error: 'Invalid signature' });
-      return;
-    }
-
-    next();
-  } catch {
-    res.status(401).json({ error: 'Signature verification failed' });
-  }
-};
+export const verifySignatureMiddleware = createVerifySignatureMiddleware({ consumeNonce: true });
+export const verifyReadOnlySignatureMiddleware = createVerifySignatureMiddleware({ consumeNonce: false });

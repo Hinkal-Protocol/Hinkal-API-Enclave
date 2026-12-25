@@ -1,19 +1,21 @@
-import { ethers } from 'ethers';
 import {
   ARC_TESTNET_USDC_ADDRESS,
+  calculateTotalFee,
   chainIds,
   ENCLAVE_API_URL,
+  ENCLAVE_TRANSACT_VARIABLE_RATE,
   ERC20ABI,
   ExternalActionId,
   httpClient,
+  TxHashResponse,
   waitForEthereumTransactionConfirmation,
 } from '@hinkal/common';
+import { ethers } from 'ethers';
 import { createJsonRpcProvider } from '@hinkal/common/functions/utils/create-provider';
 import { requireEnv } from '@hinkal/common/functions/utils/requireEnv';
 import { depositUsdcToPrivate } from '../utils/enclaveIntegrationHelpers';
-import { TxHashResponse } from '../../types';
-import { buildWithdrawAuthFields, createEnclaveSession } from '../utils/enclaveAuthHelper';
-import { fetchFeeStructure } from '../utils/fetchFeeStructure';
+import { buildAuthPost, buildWithdrawAuthFields, createEnclaveSession } from '../utils/enclaveAuthHelper';
+import { fetchFee } from '../utils/fetchFee';
 import { getPrivateBalanceForToken } from '../utils/getPrivateBalance';
 
 const CHAIN_ID = chainIds.arcTestnet;
@@ -37,9 +39,9 @@ describe('withdraw route', () => {
   jest.setTimeout(300_000);
 
   it('returns tx hash and increases public USDC balance after withdrawing from private balance', async () => {
-    const authFields = await createEnclaveSession(wallet, CHAIN_ID);
+    const authFields = await createEnclaveSession(wallet);
 
-    await depositUsdcToPrivate(wallet, CHAIN_ID, DEPOSIT_AMOUNT);
+    await depositUsdcToPrivate(wallet, CHAIN_ID, DEPOSIT_AMOUNT, authFields);
 
     const balanceBeforeWithdraw: bigint = await getUsdcBalance();
     const privateBalanceBeforeWithdraw = await getPrivateBalanceForToken(
@@ -49,7 +51,7 @@ describe('withdraw route', () => {
       authFields,
     );
 
-    const feeStructure = await fetchFeeStructure(
+    const feeAmount = await fetchFee(
       wallet,
       CHAIN_ID,
       ARC_TESTNET_USDC_ADDRESS,
@@ -58,22 +60,22 @@ describe('withdraw route', () => {
       authFields,
     );
 
-    const txData = {
+    const authParams = {
       chainId: CHAIN_ID,
       tokenAddresses: [ARC_TESTNET_USDC_ADDRESS],
       amounts: [WITHDRAW_AMOUNT.toString()],
       recipientAddress: wallet.address,
-    };
-
-    const withdrawAuthFields = await buildWithdrawAuthFields(wallet, txData);
-
-    const response = await httpClient.post<TxHashResponse>(`${ENCLAVE_API_URL}/withdraw`, {
-      ...withdrawAuthFields,
-      address: wallet.address,
-      ...txData,
       feeToken: ARC_TESTNET_USDC_ADDRESS,
-      feeStructure,
-    });
+      feeAmount,
+    };
+    const { body, headers } = await buildAuthPost(authFields, CHAIN_ID, '/withdraw', authParams, () =>
+      buildWithdrawAuthFields(authFields, wallet, authParams),
+    );
+    const response = await httpClient.post<TxHashResponse>(
+      `${ENCLAVE_API_URL}/withdraw`,
+      body,
+      headers ? { headers } : undefined,
+    );
 
     const { txHash } = response as Extract<TxHashResponse, { success: true }>;
 
@@ -89,9 +91,13 @@ describe('withdraw route', () => {
       authFields,
     );
 
+    const totalFee = calculateTotalFee(WITHDRAW_AMOUNT, {
+      feeToken: ARC_TESTNET_USDC_ADDRESS,
+      flatFee: BigInt(feeAmount),
+      variableRate: ENCLAVE_TRANSACT_VARIABLE_RATE,
+    });
+
     expect(balanceAfterWithdraw - balanceBeforeWithdraw).toBeGreaterThan(0n);
-    expect(privateBalanceAfterWithdraw - privateBalanceBeforeWithdraw).toEqual(
-      -WITHDRAW_AMOUNT - BigInt(feeStructure.flatFee),
-    );
+    expect(privateBalanceAfterWithdraw - privateBalanceBeforeWithdraw).toEqual(-WITHDRAW_AMOUNT - totalFee);
   });
 });

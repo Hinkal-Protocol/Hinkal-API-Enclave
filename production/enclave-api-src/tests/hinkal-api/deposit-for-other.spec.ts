@@ -27,7 +27,7 @@ describe('deposit-for-other route', () => {
   jest.setTimeout(300_000);
 
   it('returns tx calldata, approves, broadcasts, and increases recipient private balance by deposit amount', async () => {
-    const recipientAuthFields = await createEnclaveSession(recipientWallet, CHAIN_ID);
+    const recipientAuthFields = await createEnclaveSession(recipientWallet);
     const recipientInfo = await getRecipientInfo(recipientWallet, CHAIN_ID, recipientAuthFields);
 
     const senderBalanceBefore: bigint = await getSenderUsdcBalance();
@@ -38,7 +38,9 @@ describe('deposit-for-other route', () => {
       recipientAuthFields,
     );
 
-    await depositForOtherUsdc(senderWallet, CHAIN_ID, DEPOSIT_AMOUNT, recipientInfo);
+    const senderAuthFields = await createEnclaveSession(senderWallet);
+
+    await depositForOtherUsdc(senderWallet, CHAIN_ID, DEPOSIT_AMOUNT, recipientInfo, senderAuthFields);
 
     const senderBalanceAfter: bigint = await getSenderUsdcBalance();
     expect(senderBalanceBefore - senderBalanceAfter).toBeGreaterThanOrEqual(DEPOSIT_AMOUNT);

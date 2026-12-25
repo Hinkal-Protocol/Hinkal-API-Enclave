@@ -40,10 +40,12 @@ const createCalldata = (
   ];
 };
 
-export const generateProof: ProofGeneratorFn = async (input, circuitWasm, circuitZkey) => {
-  const wasmPath = await locateCircuit(circuitWasm);
-  const zkeyPath = await locateCircuit(circuitZkey);
-  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'proof-'));
+const generateSingleProof = async (input: any, circuitWasm: string, circuitZkey: string) => {
+  const [wasmPath, zkeyPath, tempDir] = await Promise.all([
+    locateCircuit(circuitWasm),
+    locateCircuit(circuitZkey),
+    fs.mkdtemp(path.join(os.tmpdir(), 'proof-')),
+  ]);
   try {
     const inputPath = path.join(tempDir, 'input.json');
     const wtnsPath = path.join(tempDir, 'witness.wtns');
@@ -54,10 +56,26 @@ export const generateProof: ProofGeneratorFn = async (input, circuitWasm, circui
     await execFileAsync('snarkjs', ['wc', wasmPath, inputPath, wtnsPath]);
     await execFileAsync('prover', [zkeyPath, wtnsPath, proofPath, pubPath]);
 
-    const proof = JSON.parse(await fs.readFile(proofPath, 'utf-8'));
-    const publicSignals: string[] = JSON.parse(await fs.readFile(pubPath, 'utf-8'));
+    const [proofRaw, publicSignalsRaw] = await Promise.all([
+      fs.readFile(proofPath, 'utf-8'),
+      fs.readFile(pubPath, 'utf-8'),
+    ]);
+    const proof = JSON.parse(proofRaw);
+    const publicSignals: string[] = JSON.parse(publicSignalsRaw);
     return { proof, publicSignals, zkCallData: createCalldata(proof, publicSignals) };
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true });
   }
+};
+
+export const generateProof: ProofGeneratorFn = async (inputs, circuitWasmFilenames, circuitZkeyFilenames) => {
+  if (inputs.length !== circuitWasmFilenames.length || inputs.length !== circuitZkeyFilenames.length) {
+    throw new Error('Inputs, wasm, and zkey arrays must have the same length');
+  }
+
+  return await Promise.all(
+    inputs.map((circuitInput, i) =>
+      generateSingleProof(circuitInput, circuitWasmFilenames[i], circuitZkeyFilenames[i]),
+    ),
+  );
 };

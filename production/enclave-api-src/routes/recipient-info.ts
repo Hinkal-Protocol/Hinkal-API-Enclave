@@ -1,22 +1,23 @@
 import { Request, Response, Router } from 'express';
-import { getErrorMessage } from '@hinkal/common';
+import { getErrorMessage, RecipientInfoResponse } from '@hinkal/common';
 import { hinkalInitializerService } from '../services/hinkalInitializerService';
-import { BalanceRequest, RecipientInfoResponse } from '../types/route.types';
-import { verifySignatureMiddleware } from '../middleware';
+import { verifyReadOnlySignatureMiddleware } from '../middleware';
 
 const router = Router();
 
 router.get(
   '/recipient-info',
-  verifySignatureMiddleware,
-  async (req: Request<object, RecipientInfoResponse, never, BalanceRequest>, res: Response<RecipientInfoResponse>) => {
+  verifyReadOnlySignatureMiddleware,
+  async (req: Request<object, RecipientInfoResponse>, res: Response<RecipientInfoResponse>) => {
     try {
-      const { address, chainId } = req.query;
-      const chainIdNum = Number(chainId);
-
-      const hinkal = await hinkalInitializerService.initalizeHinkalForAddress(address, chainIdNum);
-
-      const recipientInfo = hinkal.getRecipientInfo();
+      const chainIdNum = Number(req.query.chainId);
+      const recipientInfo = await hinkalInitializerService.withHinkalForAddress(
+        res.locals.address,
+        chainIdNum,
+        async (hinkal) => {
+          return hinkal.getRecipientInfo();
+        },
+      );
 
       res.status(200).json({ success: true, recipientInfo });
     } catch (error) {

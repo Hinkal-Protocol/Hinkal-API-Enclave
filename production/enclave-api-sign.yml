@@ -1,0 +1,61 @@
+name: Sign enclave-api image
+on:
+  workflow_call:
+    inputs:
+      digest:
+        type: string
+        required: true
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      DIGEST: ${{ inputs.digest }}
+    steps:
+      - name: Validate build digest
+        run: '[[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]'
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/enclave-api-env
+
+      - name: Load release names
+        uses: ./.github/actions/enclave-api-env
+
+      - name: Authenticate to GCP
+        id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          token_format: access_token
+          workload_identity_provider: ${{ env.WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ env.SIGN_SERVICE_ACCOUNT }}
+
+      - name: Login to Artifact Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: oauth2accesstoken
+          password: ${{ steps.auth.outputs.access_token }}
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+
+      # Confidential Space reads the key and algorithm from these annotations; without them key_id never matches.
+      - name: Sign image
+        shell: bash
+        env:
+          COSIGN_REPOSITORY: ${{ env.SIGNATURE_REPOSITORY }}
+        run: |
+          IMAGE="$IMAGE_REPOSITORY@$DIGEST"
+          pub=$(cosign public-key --key "$SIGNING_KEY" | openssl base64 -A | tr -d '=')
+          cosign sign --yes --tlog-upload=false --key "$SIGNING_KEY" \
+            -a dev.cosignproject.cosign/sigalg=ECDSA_P256_SHA256 \
+            -a dev.cosignproject.cosign/pub="$pub" \
+            "$IMAGE"
+          cosign verify --key "$SIGNING_KEY" --insecure-ignore-tlog=true \
+            -a dev.cosignproject.cosign/sigalg=ECDSA_P256_SHA256 \
+            -a dev.cosignproject.cosign/pub="$pub" \
+            "$IMAGE" >/dev/null

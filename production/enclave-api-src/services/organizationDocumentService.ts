@@ -1,7 +1,8 @@
-import { getErrorMessage, HttpError } from '@hinkal/common';
+import { API_ERROR_MESSAGES, currentTronChainId, getErrorMessage, HttpError, toBase58IfTron } from '@hinkal/common';
 import { Organization, OrganizationModel, PolicyRecord } from '../models/OrganizationSchema';
 import { OrganizationUser, OrganizationUserModel } from '../models/OrganizationUserSchema';
 import { publicDoc, toRecord, verifyRawDoc } from '../utils/documentSigning';
+import { assertString, assertUuid } from '../utils/queryGuards';
 
 const ORG_INTEGRITY_LABEL = 'organization';
 const USER_INTEGRITY_LABEL = 'organization user';
@@ -9,11 +10,12 @@ const USER_INTEGRITY_LABEL = 'organization user';
 const verifyOrHttpError = async <T>(
   doc: unknown,
   label: string,
+  query: Record<string, unknown>,
   notFoundStatus: number,
   notFoundMessage: string,
 ): Promise<T> => {
   try {
-    const verified = await verifyRawDoc(toRecord(doc), label);
+    const verified = await verifyRawDoc(toRecord(doc), label, query);
     if (!verified) throw new HttpError(notFoundStatus, notFoundMessage);
     return verified as T;
   } catch (err) {
@@ -24,47 +26,81 @@ const verifyOrHttpError = async <T>(
 
 export class OrganizationDocuments {
   static async get(organizationId: string): Promise<Organization> {
-    const raw = await OrganizationModel.findOne({ organizationId }).lean();
-    return verifyOrHttpError<Organization>(raw, ORG_INTEGRITY_LABEL, 404, 'Organization not found');
+    const query = { organizationId: assertUuid(organizationId, 'organizationId') };
+    const raw = await OrganizationModel.findOne(query).lean();
+    return verifyOrHttpError<Organization>(
+      raw,
+      ORG_INTEGRITY_LABEL,
+      query,
+      404,
+      API_ERROR_MESSAGES.ORGANIZATION_NOT_FOUND,
+    );
   }
 
   static async getPolicies(organizationId: string): Promise<{ organizationId: string; policies: PolicyRecord[] }> {
-    const raw = await OrganizationModel.findOne({ organizationId }).lean();
-    const org = await publicDoc(toRecord(raw), ORG_INTEGRITY_LABEL);
-    if (!org) throw new HttpError(404, 'Organization not found');
+    const query = { organizationId: assertUuid(organizationId, 'organizationId') };
+    const raw = await OrganizationModel.findOne(query).lean();
+    const org = await publicDoc(toRecord(raw), ORG_INTEGRITY_LABEL, query);
+    if (!org) throw new HttpError(404, API_ERROR_MESSAGES.ORGANIZATION_NOT_FOUND);
     return { organizationId, policies: (org.policies as PolicyRecord[]) ?? [] };
   }
 }
 
 export class OrganizationUserDocuments {
   static async getByPublicKey(organizationId: string, publicKey: string): Promise<OrganizationUser> {
-    const raw = await OrganizationUserModel.findOne({ organizationId, publicKey }).lean();
-    return verifyOrHttpError<OrganizationUser>(raw, USER_INTEGRITY_LABEL, 403, 'Signer not found in organization');
+    const query = {
+      organizationId: assertUuid(organizationId, 'organizationId'),
+      publicKey: assertString(publicKey, 'publicKey'),
+    };
+    const raw = await OrganizationUserModel.findOne(query).lean();
+    return verifyOrHttpError<OrganizationUser>(
+      raw,
+      USER_INTEGRITY_LABEL,
+      query,
+      403,
+      API_ERROR_MESSAGES.SIGNER_NOT_IN_ORGANIZATION,
+    );
   }
 
   static async getByUserId(organizationId: string, userId: string): Promise<OrganizationUser> {
-    const raw = await OrganizationUserModel.findOne({ organizationId, userId }).lean();
-    return verifyOrHttpError<OrganizationUser>(raw, USER_INTEGRITY_LABEL, 404, 'User not found');
+    const query = {
+      organizationId: assertUuid(organizationId, 'organizationId'),
+      userId: assertUuid(userId, 'userId'),
+    };
+    const raw = await OrganizationUserModel.findOne(query).lean();
+    return verifyOrHttpError<OrganizationUser>(
+      raw,
+      USER_INTEGRITY_LABEL,
+      query,
+      404,
+      API_ERROR_MESSAGES.USER_NOT_FOUND,
+    );
   }
 
   static async getByWallet(organizationId: string, userId: string, walletAddress: string): Promise<OrganizationUser> {
-    const raw = await OrganizationUserModel.findOne({
-      organizationId,
-      userId,
-      $or: [
-        { 'wallets.evmAddress': walletAddress },
-        { 'wallets.tronAddress': walletAddress },
-        { 'wallets.solanaAddress': walletAddress },
-      ],
-    }).lean();
-    return verifyOrHttpError<OrganizationUser>(raw, USER_INTEGRITY_LABEL, 403, 'Wallet does not belong to user');
+    const assertedWallet = assertString(walletAddress, 'walletAddress');
+    const tronWallet = toBase58IfTron(currentTronChainId, assertedWallet);
+    const user = await OrganizationUserDocuments.getByUserId(organizationId, userId);
+    const isOwned = user.wallets.some(
+      ({ evmAddress, tronAddress, solanaAddress }) =>
+        evmAddress === assertedWallet || tronAddress === tronWallet || solanaAddress === assertedWallet,
+    );
+    if (!isOwned) throw new HttpError(403, API_ERROR_MESSAGES.WALLET_NOT_OWNED);
+    return user;
   }
 
   static async listByOrganization(organizationId: string): Promise<OrganizationUser[]> {
-    const raws = await OrganizationUserModel.find({ organizationId }).lean();
+    const query = { organizationId: assertUuid(organizationId, 'organizationId') };
+    const raws = await OrganizationUserModel.find(query).lean();
     return Promise.all(
       raws.map((raw) =>
-        verifyOrHttpError<OrganizationUser>(raw, USER_INTEGRITY_LABEL, 500, 'User integrity check failed'),
+        verifyOrHttpError<OrganizationUser>(
+          raw,
+          USER_INTEGRITY_LABEL,
+          query,
+          500,
+          API_ERROR_MESSAGES.USER_INTEGRITY_CHECK_FAILED,
+        ),
       ),
     );
   }

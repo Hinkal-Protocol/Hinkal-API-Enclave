@@ -9,6 +9,7 @@ export enum DepositAndWithdrawOrderStatus {
 
 export interface DepositAndWithdrawOrder {
   orderId: string;
+  deploymentMode?: string;
   chainId: number;
   senderAddress: string;
   recipients: { address: string; amount: string }[];
@@ -18,16 +19,20 @@ export interface DepositAndWithdrawOrder {
   variableRate: string;
   utxoAmounts: string[];
   txCompletionTime?: number;
+  ref?: string;
+  keyId?: string;
+  partnerFeeBps?: number;
   status: DepositAndWithdrawOrderStatus;
   txHash?: string;
   scheduleId?: string;
-  preparedAt: Date;
   enclaveHmac?: object;
+  bridgeQuote?: string; // encrypted private send bridge quote; set only for private send bridge orders
 }
 
 const DepositAndWithdrawOrderSchema = new Schema<DepositAndWithdrawOrder>(
   {
     orderId: { type: String, required: true, unique: true, index: true },
+    deploymentMode: { type: String },
     chainId: { type: Number, required: true },
     senderAddress: { type: String, required: true },
     recipients: { type: [{ _id: false, address: String, amount: String }], required: true },
@@ -37,11 +42,14 @@ const DepositAndWithdrawOrderSchema = new Schema<DepositAndWithdrawOrder>(
     variableRate: { type: String, required: true },
     utxoAmounts: { type: [String], required: true, default: [] },
     txCompletionTime: { type: Number },
+    ref: { type: String },
+    keyId: { type: String },
+    partnerFeeBps: { type: Number },
     status: { type: String, enum: Object.values(DepositAndWithdrawOrderStatus), required: true },
     txHash: { type: String },
     scheduleId: { type: String },
-    preparedAt: { type: Date, required: true, default: () => new Date() },
     enclaveHmac: { type: Object },
+    bridgeQuote: { type: String },
   },
   { strict: false, versionKey: false },
 );

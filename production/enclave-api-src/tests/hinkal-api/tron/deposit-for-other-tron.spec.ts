@@ -1,7 +1,7 @@
-import { createEnclaveTronSession } from '../../utils/enclaveTronAuthHelper';
+import { createEnclaveSessionTron } from '../../utils/enclaveAuthHelperTron';
 import { depositForOtherUsdt, getRecipientInfo, getTronUsdtBalance } from '../../utils/tronIntegrationHelpers';
 import { getPrivateBalanceForToken } from '../../utils/getPrivateBalanceTron';
-import { TRON_NILE_CHAIN_ID, TRON_NILE_USDT_ADDRESS } from '../../utils/tronTestConstants';
+import { TRON_NILE_USDT_ADDRESS } from '../../utils/tronTestConstants';
 import {
   getEnclaveTronRecipientTestWallet,
   getEnclaveTronTestWallet,
@@ -22,7 +22,7 @@ describe('deposit-for-other route (Tron Nile)', () => {
   jest.setTimeout(300_000);
 
   it('returns tx calldata, approves, broadcasts, and increases recipient private balance by deposit amount', async () => {
-    const recipientAuthFields = await createEnclaveTronSession(recipientWallet, TRON_NILE_CHAIN_ID);
+    const recipientAuthFields = await createEnclaveSessionTron(recipientWallet.tronWeb, recipientWallet.address);
     const recipientInfo = await getRecipientInfo(recipientWallet, recipientAuthFields);
 
     const senderBalanceBefore = await getTronUsdtBalance(senderWallet);
@@ -32,7 +32,9 @@ describe('deposit-for-other route (Tron Nile)', () => {
       recipientAuthFields,
     );
 
-    await depositForOtherUsdt(senderWallet, DEPOSIT_AMOUNT, recipientInfo);
+    const senderAuthFields = await createEnclaveSessionTron(senderWallet.tronWeb, senderWallet.address);
+
+    await depositForOtherUsdt(senderWallet, DEPOSIT_AMOUNT, recipientInfo, senderAuthFields);
 
     const senderBalanceAfter = await getTronUsdtBalance(senderWallet);
     expect(senderBalanceBefore - senderBalanceAfter).toBeGreaterThanOrEqual(DEPOSIT_AMOUNT);

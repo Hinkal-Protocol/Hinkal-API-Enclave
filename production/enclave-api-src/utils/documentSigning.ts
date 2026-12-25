@@ -1,7 +1,6 @@
 import { createHash, createHmac, timingSafeEqual } from 'crypto';
 import mongoose from 'mongoose';
-import { requireEnv } from '@hinkal/common/functions/utils/requireEnv';
-import { cryptoHelper } from '../crypto';
+import { ENCLAVE_API_HMAC_SEED } from '../constants';
 
 const INTEGRITY_FIELD = 'enclaveHmac';
 const INTEGRITY_ALGORITHM = 'HMAC_SHA256';
@@ -9,17 +8,12 @@ const INTEGRITY_ALGORITHM = 'HMAC_SHA256';
 /** Fields stored by MongoDB/Mongoose but not part of the signed payload. */
 const UNSIGNED_FIELDS = new Set(['_id', '__v', INTEGRITY_FIELD]);
 
-let hmacKeyCache: Buffer | null = null;
+if (!/^[0-9a-f]{64}$/i.test(ENCLAVE_API_HMAC_SEED)) throw new Error('ENCLAVE_API_HMAC_SEED must be 64 hex characters');
+const HMAC_SEED = Buffer.from(ENCLAVE_API_HMAC_SEED, 'utf8');
 
-const getHmacKey = async (): Promise<Buffer> => {
-  if (hmacKeyCache) return hmacKeyCache;
-  const encryptedSeed = Buffer.from(requireEnv('ENCLAVE_HMAC_ENCRYPTED_SEED'), 'base64');
-  const seed = await cryptoHelper.decrypt(encryptedSeed);
-  hmacKeyCache = createHash('sha256')
-    .update(Buffer.concat([Buffer.from('enclave-db-hmac-v1:'), seed]))
-    .digest();
-  return hmacKeyCache;
-};
+const HMAC_KEY = createHash('sha256')
+  .update(Buffer.concat([Buffer.from('enclave-db-hmac-v1:'), HMAC_SEED]))
+  .digest();
 
 const canonicalPayload = (doc: Record<string, unknown>): string => {
   const filtered = Object.entries(doc)
@@ -40,8 +34,7 @@ const canonicalPayload = (doc: Record<string, unknown>): string => {
 };
 
 const computeSignature = async (doc: Record<string, unknown>): Promise<string> => {
-  const key = await getHmacKey();
-  return createHmac('sha256', key).update(canonicalPayload(doc)).digest('base64');
+  return createHmac('sha256', HMAC_KEY).update(canonicalPayload(doc)).digest('base64');
 };
 
 export const sealDocument = async (doc: Record<string, unknown>): Promise<Record<string, unknown>> => {
@@ -49,7 +42,7 @@ export const sealDocument = async (doc: Record<string, unknown>): Promise<Record
   return { ...doc, [INTEGRITY_FIELD]: { algorithm: INTEGRITY_ALGORITHM, signature } };
 };
 
-export const verifyDocument = async (doc: Record<string, unknown>, label: string): Promise<void> => {
+const verifyDocument = async (doc: Record<string, unknown>, label: string): Promise<void> => {
   const integrity = doc[INTEGRITY_FIELD] as Record<string, unknown> | undefined;
   if (!integrity || typeof integrity !== 'object') {
     throw new Error(`${label} integrity metadata missing`);
@@ -72,20 +65,25 @@ export const toRecord = (doc: unknown): Record<string, unknown> | null | undefin
   return doc as Record<string, unknown>;
 };
 
+// MongoDB can match `query` on a duplicate field that the driver then drops, returning someone else's record.
+// Checking the seal with the queried values in place rejects it.
 export const verifyRawDoc = async (
   doc: Record<string, unknown> | null | undefined,
   label: string,
+  query: Record<string, unknown>,
 ): Promise<Record<string, unknown> | null> => {
   if (!doc) return null;
-  await verifyDocument(doc, label);
-  return doc;
+  const requested = { ...doc, ...query };
+  await verifyDocument(requested, label);
+  return requested;
 };
 
 export const publicDoc = async (
   doc: Record<string, unknown> | null | undefined,
   label: string,
+  query: Record<string, unknown>,
 ): Promise<Record<string, unknown> | null> => {
-  const verified = await verifyRawDoc(doc, label);
+  const verified = await verifyRawDoc(doc, label, query);
   if (!verified) return null;
   return stripInternalFields(verified);
 };

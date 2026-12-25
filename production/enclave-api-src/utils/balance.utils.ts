@@ -1,118 +1,98 @@
-import { liveChainStateService } from '@hinkal/backend-common';
 import {
   addressToHexFormat,
   chainIds,
+  currentSolanaChainId,
   currentTronChainId,
-  getErc20TokensForChain,
   getPublicBalancesOfTokens,
   getSolanaPublicBalances,
   isSolanaLike,
-  isTronLike,
   isValidSolanaPublicKey,
   isValidTronAddress,
   Logger,
-  networkRegistry,
-  resetCache,
+  toBase58IfTron,
   TokenBalance,
+  validateWalletAddressForChainId,
 } from '@hinkal/common';
+import { getErc20TokensForChain } from '@hinkal/erc20-registry';
 import { hinkalInitializerService } from '../services/hinkalInitializerService';
+import { walletSecretsService } from '../services/walletSecretsService';
 
-const validateWalletAddressForChainId = (walletAddress: string, chainId: number): void => {
-  if (!networkRegistry[chainId]) {
-    throw new Error(`Unsupported chainId: ${chainId}`);
-  }
-
-  const isSolanaAddress = isValidSolanaPublicKey(walletAddress);
-  const isTronAddress = isValidTronAddress(walletAddress);
-
-  if (isSolanaAddress && !isSolanaLike(chainId)) {
-    throw new Error('walletAddress is Solana but chainId is not Solana-like');
-  }
-  if (isTronAddress && !isTronLike(chainId)) {
-    throw new Error('walletAddress is Tron but chainId is not Tron-like');
-  }
-  if (!isSolanaAddress && !isTronAddress && (isSolanaLike(chainId) || isTronLike(chainId))) {
-    throw new Error('walletAddress is EVM-like but chainId is not EVM-like');
-  }
-};
-
-export const refreshAddressCache = async (address: string, chainId: number) => {
-  const hinkal = await hinkalInitializerService.initalizeHinkalForAddress(address, chainId);
-  const shieldedPublicKey = hinkal.userKeys.getShieldedPublicKey();
-
-  hinkal.getSupportedChains().forEach((supportedChainId) => {
-    resetCache(hinkal, supportedChainId, shieldedPublicKey);
-  });
-};
-
-export const refreshUserCache = async (
-  organizationId: string,
-  userId: string,
-  signerPublicKey: string,
-  walletAddress: string,
-) => {
-  let addressChainId = chainIds.ethMainnet;
-  if (isValidTronAddress(walletAddress)) addressChainId = currentTronChainId;
-  else if (isValidSolanaPublicKey(walletAddress)) addressChainId = chainIds.solanaMainnet;
-
-  const hinkal = await hinkalInitializerService.initHinkalForOrganization(
-    organizationId,
-    userId,
-    signerPublicKey,
-    walletAddress,
-    addressChainId,
-  );
-  const shieldedPublicKey = hinkal.userKeys.getShieldedPublicKey();
-
-  hinkal.getSupportedChains().forEach((chainId) => {
-    resetCache(hinkal, chainId, shieldedPublicKey);
-  });
+const getWalletChainId = (walletAddress: string): number => {
+  if (isValidTronAddress(walletAddress)) return currentTronChainId;
+  if (isValidSolanaPublicKey(walletAddress)) return currentSolanaChainId;
+  return chainIds.ethMainnet;
 };
 
 export const fetchPrivateBalances = async (
   organizationId: string,
   userId: string,
   signerPublicKey: string,
-  walletAddress: string,
+  requestWalletAddress: string,
   chainId: number | undefined,
   useBlockedUtxos: boolean,
 ) => {
-  let addressChainId = chainIds.ethMainnet;
-  if (isValidTronAddress(walletAddress)) addressChainId = currentTronChainId;
-  else if (isValidSolanaPublicKey(walletAddress)) addressChainId = chainIds.solanaMainnet;
-
-  const hinkal = await hinkalInitializerService.initHinkalForOrganization(
-    organizationId,
-    userId,
-    signerPublicKey,
-    walletAddress,
-    addressChainId,
-  );
-
+  const walletAddress =
+    chainId === undefined
+      ? await walletSecretsService.resolveWalletAddress(organizationId, userId, signerPublicKey, requestWalletAddress)
+      : requestWalletAddress;
   if (chainId !== undefined) {
     validateWalletAddressForChainId(walletAddress, chainId);
   }
 
-  const targetChainIds = chainId !== undefined ? [chainId] : hinkal.getSupportedChains();
-  const privateTokenBalancesByChain = await Promise.all(
-    targetChainIds.map(async (targetChainId) => {
-      try {
-        await liveChainStateService.prepareHinkal(targetChainId, hinkal);
-        return await hinkal.getTotalBalance(targetChainId, undefined, undefined, false, true, useBlockedUtxos);
-      } catch (err) {
-        Logger.error(`Error fetching balances for chainId ${targetChainId}:`, err);
-        return [];
-      }
-    }),
-  );
-  const privateTokenBalances = privateTokenBalancesByChain.flat();
+  return hinkalInitializerService.withHinkalForOrganization(
+    organizationId,
+    userId,
+    signerPublicKey,
+    walletAddress,
+    getWalletChainId(walletAddress),
+    async (hinkal) => {
+      const targetChainIds = chainId !== undefined ? [chainId] : hinkal.getSupportedChains();
 
-  return privateTokenBalances
-    .filter(({ balance }) => balance > 0n)
-    .map(({ token, balance }) => ({ token, balance: balance.toString() }));
+      const privateTokenBalancesByChain = await hinkal.getTotalBalances(
+        targetChainIds,
+        undefined,
+        undefined,
+        false,
+        true,
+        useBlockedUtxos,
+      );
+      const privateTokenBalances = [...privateTokenBalancesByChain.values()].flat();
+
+      return privateTokenBalances
+        .filter(({ balance }) => balance > 0n)
+        .map(({ token, balance }) => ({ token, balance: balance.toString() }));
+    },
+  );
 };
 
-export const fetchPublicBalances = async (walletAddress: string, chainId: number) => {
+export const fetchStuckBridgeBalances = async (
+  organizationId: string,
+  userId: string,
+  signerPublicKey: string,
+  requestWalletAddress: string,
+) => {
+  const walletAddress = await walletSecretsService.resolveWalletAddress(
+    organizationId,
+    userId,
+    signerPublicKey,
+    requestWalletAddress,
+  );
+
+  return hinkalInitializerService.withHinkalForOrganization(
+    organizationId,
+    userId,
+    signerPublicKey,
+    walletAddress,
+    getWalletChainId(walletAddress),
+    async (hinkal) => {
+      const balances = await hinkal.getStuckBridgeBalances(hinkal.getSupportedChains());
+      return balances.map(({ token, balance }) => ({ token, balance: balance.toString() }));
+    },
+  );
+};
+
+export const fetchPublicBalances = async (requestWalletAddress: string, chainId: number) => {
+  const walletAddress = toBase58IfTron(chainId, requestWalletAddress);
   validateWalletAddressForChainId(walletAddress, chainId);
 
   let balancesByChain: TokenBalance[] = [];

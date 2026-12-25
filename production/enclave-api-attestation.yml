@@ -1,0 +1,83 @@
+name: Publish enclave-api attestation
+on:
+  workflow_call:
+    inputs:
+      digest:
+        type: string
+        required: true
+    secrets:
+      ATTESTATIONS_REPO_TOKEN:
+        required: true
+jobs:
+  publish:
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    env:
+      DIGEST: ${{ inputs.digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+
+      - name: Build JS bundle for audit
+        run: |
+          corepack enable
+          yarn install --immutable
+          npx nx build enclave-api --configuration=production
+
+      - name: Sign digest and publish to attestations repo
+        env:
+          ATTESTATIONS_REPO_TOKEN: ${{ secrets.ATTESTATIONS_REPO_TOKEN }}
+        run: |
+          echo "$DIGEST" > digest.txt
+          echo "${{ github.sha }}" >> digest.txt
+          cosign sign-blob --yes --bundle bundle.json digest.txt
+
+          git clone https://x-access-token:${ATTESTATIONS_REPO_TOKEN}@github.com/Hinkal-Protocol/Hinkal-API-Enclave.git attestations-repo
+
+          DEPLOY_DIR=attestations-repo/production
+          mkdir -p "$DEPLOY_DIR"
+
+          cp digest.txt "$DEPLOY_DIR/digest.txt"
+          cp bundle.json "$DEPLOY_DIR/bundle.json"
+
+          git -C attestations-repo rm -r --ignore-unmatch production/enclave-api-src production/enclave-api-dist
+          cp -r apps/enclave-api/src "$DEPLOY_DIR/enclave-api-src"
+
+          mkdir -p "$DEPLOY_DIR/enclave-api-dist"
+          cp dist/apps/enclave-api/*.js "$DEPLOY_DIR/enclave-api-dist/"
+          cp apps/enclave-api/runtime-package.json "$DEPLOY_DIR/enclave-api-dist/package.json"
+          cp apps/enclave-api/runtime-yarn.lock "$DEPLOY_DIR/enclave-api-dist/yarn.lock"
+          cp .yarnrc.yml "$DEPLOY_DIR/enclave-api-dist/"
+
+          cp .github/workflows/enclaveApiGcp.yaml .github/workflows/enclave-api-*.yml "$DEPLOY_DIR/"
+          cp .github/actions/enclave-api-env/action.yaml "$DEPLOY_DIR/enclave-api-env.yaml"
+          cp apps/enclave-api/scripts/circuits.json "$DEPLOY_DIR/circuits.json"
+
+          cd attestations-repo
+          git config user.email "ci@hinkal.pro"
+          git config user.name "Hinkal CI"
+          git add .
+          git commit -m "deploy: production ${{ github.sha }}"
+          for attempt in 1 2 3; do
+            git pull --rebase && git push && exit 0
+            sleep 5
+          done
+          exit 1
+
+      - name: Create GitHub release (production)
+        env:
+          GH_TOKEN: ${{ secrets.ATTESTATIONS_REPO_TOKEN }}
+        run: |
+          TAG="v$(date +%Y%m%d)-$(echo '${{ github.sha }}' | cut -c1-7)-${{ github.run_id }}-${{ github.run_attempt }}"
+          gh release create "$TAG" \
+            --repo Hinkal-Protocol/Hinkal-API-Enclave \
+            --title "Production deploy ${TAG}" \
+            --notes "Source commit: ${{ github.sha }}" \
+            "attestations-repo/production/digest.txt" \
+            "attestations-repo/production/bundle.json"

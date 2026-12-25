@@ -1,0 +1,63 @@
+name: Roll out enclave-api
+on:
+  workflow_call:
+    inputs:
+      digest:
+        required: true
+        type: string
+jobs:
+  deploy:
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: terraform/gcp-enclave-api/deploy
+        shell: bash
+    env:
+      TF_IN_AUTOMATION: true
+      TF_VAR_image_digest: ${{ inputs.digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            terraform/gcp-enclave-api/deploy
+            .github/actions/enclave-api-env
+
+      - name: Load release names
+        uses: ./.github/actions/enclave-api-env
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ env.WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ env.DEPLOY_SERVICE_ACCOUNT }}
+
+      - name: Create instance template
+        env:
+          TF_VAR_deployment_mode: ${{ env.DEPLOYMENT_MODE }}
+        run: |
+          terraform init -input=false -lockfile=readonly -backend-config="bucket=$DEPLOY_STATE_BUCKET"
+          terraform apply -input=false -auto-approve
+
+      - name: Roll out and verify the new VM
+        run: ./rollout-mig.sh
+
+      - name: Remove old signature tags
+        run: |
+          current="${TF_VAR_image_digest/:/-}.sig"
+          tags=$(gcloud artifacts docker tags list "$SIGNATURE_REPOSITORY" --format='value(tag.basename())')
+          grep -Fxq "$current" <<< "$tags" || { echo "Missing live signature"; exit 1; }
+          while read -r tag; do
+            if [[ "$tag" =~ ^sha256-[0-9a-f]{64}\.sig$ && "$tag" != "$current" ]]; then
+              gcloud artifacts docker tags delete "$SIGNATURE_REPOSITORY:$tag" --quiet
+            fi
+          done <<< "$tags"

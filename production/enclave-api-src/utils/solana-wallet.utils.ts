@@ -5,10 +5,9 @@ import {
   TransactionMessage,
   VersionedTransaction,
 } from '@solana/web3.js';
-import { networkRegistry } from '@hinkal/common/constants/chains.constants';
 import { buildSolanaTransferInstructions } from '@hinkal/common/functions/pre-transaction/solanaTransfer.utils';
 import { ERC20Token } from '@hinkal/common/types/token.types';
-import { HttpError } from '@hinkal/common';
+import { networkRegistry, THROWN_ERROR_MESSAGES } from '@hinkal/common';
 import { SolanaLocalSigner } from '../data-structures';
 import { walletSecretsService } from '../services/walletSecretsService';
 
@@ -19,8 +18,7 @@ export const buildSolanaSigner = async (
   walletAddress: string,
   chainId: number,
 ): Promise<{ signer: SolanaLocalSigner; connection: Connection }> => {
-  const { fetchRpcUrl } = networkRegistry[chainId];
-  if (!fetchRpcUrl) throw new HttpError(500, `No RPC URL configured for chain ${chainId}`);
+  const { rpcUrl } = networkRegistry[chainId];
 
   const { childWallet } = await walletSecretsService.getSeedHashAndChildWallet(
     organizationId,
@@ -29,28 +27,9 @@ export const buildSolanaSigner = async (
     walletAddress,
   );
 
-  const connection = new Connection(fetchRpcUrl, 'confirmed');
+  const connection = new Connection(rpcUrl, 'confirmed');
   const signer = new SolanaLocalSigner(childWallet.solana.secretKey, childWallet.solana.publicKey);
   return { signer, connection };
-};
-
-export const buildAndSendSolanaTransaction = async (
-  connection: Connection,
-  signer: SolanaLocalSigner,
-  instructions: TransactionInstruction[],
-): Promise<string> => {
-  const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash();
-  const message = new TransactionMessage({
-    payerKey: signer.publicKey,
-    recentBlockhash: blockhash,
-    instructions,
-  }).compileToV0Message();
-
-  const tx = new VersionedTransaction(message);
-  const signed = await signer.signTransaction(tx);
-  const signature = await connection.sendRawTransaction(signed.serialize());
-  await connection.confirmTransaction({ signature, blockhash, lastValidBlockHeight }, 'confirmed');
-  return signature;
 };
 
 export const buildSolanaTransferInstructionsForSend = async (
@@ -69,12 +48,17 @@ export const signAndSendSerializedSolanaTransaction = async (
   signer: SolanaLocalSigner,
   serializedTransactionBase64: string,
 ): Promise<string> => {
-  const txBuffer = Buffer.from(serializedTransactionBase64, 'base64');
-  const tx = VersionedTransaction.deserialize(txBuffer);
-  const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash();
-  tx.message.recentBlockhash = blockhash;
-  const signed = await signer.signTransaction(tx);
-  const signature = await connection.sendRawTransaction(signed.serialize());
-  await connection.confirmTransaction({ signature, blockhash, lastValidBlockHeight }, 'confirmed');
-  return signature;
+  const { message } = VersionedTransaction.deserialize(Buffer.from(serializedTransactionBase64, 'base64'));
+  if (message.header.numRequiredSignatures !== 1 || !message.staticAccountKeys[0]?.equals(signer.publicKey)) {
+    throw new Error(THROWN_ERROR_MESSAGES.SOLANA_TRANSACTION_MUST_HAVE_ENCLAVE_WALLET_AS_ONLY_SIGNER);
+  }
+  const addressLookupTableAccounts = await Promise.all(
+    message.addressTableLookups.map(async ({ accountKey }) => {
+      const { value } = await connection.getAddressLookupTable(accountKey);
+      if (!value) throw new Error(`${THROWN_ERROR_MESSAGES.FAILED_TO_FETCH_LOOKUP_TABLE}: ${accountKey.toBase58()}`);
+      return value;
+    }),
+  );
+  const { instructions } = TransactionMessage.decompile(message, { addressLookupTableAccounts });
+  return signer.sendV1Transaction(connection, instructions);
 };

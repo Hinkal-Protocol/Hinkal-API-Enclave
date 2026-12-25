@@ -11,7 +11,13 @@ export type EnclaveTypedDataPrimaryType =
   | 'Withdraw'
   | 'Swap'
   | 'PrivateSend'
-  | 'WithdrawStuckUtxos';
+  | 'PrivateSendBridge'
+  | 'WithdrawStuckUtxos'
+  | 'RecoverStuckBridgeBalance'
+  | 'RecoverStuckBalance'
+  | 'ReceiveVaultRecover'
+  | 'TransferAddress'
+  | 'TransferAddressBridge';
 
 export type EnclaveTypedDataPayload = {
   domain: TypedDataDomain;
@@ -21,7 +27,7 @@ export type EnclaveTypedDataPayload = {
 
 export type BaseAuthFields = {
   nonce: string;
-  address: string;
+  sessionId: string;
   chainId: number;
 };
 

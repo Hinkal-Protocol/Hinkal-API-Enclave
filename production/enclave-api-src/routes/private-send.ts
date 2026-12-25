@@ -1,45 +1,62 @@
-import { Request, Response, Router } from 'express';
-import { verifyDepositAndWithdrawSignatureMiddleware } from '../middleware';
-import { DepositAndWithdrawRequest, DepositAndWithdrawResponse } from '../types';
 import {
-  ExternalActionId,
-  getERC20Token,
+  DepositAndWithdrawResponse,
+  ENCLAVE_TRANSACT_VARIABLE_RATE,
   getErrorMessage,
-  getFeeStructure,
-  hinkalPalEvmDepositPrepare,
-  hinkalPalSolanaDepositPrepare,
-  hinkalPalTronDepositPrepare,
-  isSolanaLike,
-  isTronLike,
+  isValidAddressForChain,
   Logger,
-  networkRegistry,
-  PAY_SEND_VARIABLE_RATE,
 } from '@hinkal/common';
-import { ethers } from 'ethers';
-import { DepositAndWithdrawOrderModel, DepositAndWithdrawOrderStatus } from '../models';
+import { Request, Response, Router } from 'express';
+import {
+  getRequestAttribution,
+  partnerKeyMiddleware,
+  verifyDepositAndWithdrawSignatureMiddleware,
+  verifyReadOnlySignatureMiddleware,
+} from '../middleware';
+import { DepositAndWithdrawRequest } from '../types';
+import { resolveRefVariableRate } from '../utils/referralWhitelist';
 import { hinkalInitializerService } from '../services/hinkalInitializerService';
-import { sealDocument } from '../utils/documentSigning';
-import { enclaveDepositDispatcherService } from '../services/EnclaveWithdrawDispatcherService';
-import { resolveDepositAndWithdrawScheduleStatus } from '../services/resolveDepositAndWithdrawScheduleStatus';
-import { resolveDepositAndWithdrawPublicStatus } from '../utils/resolveDepositAndWithdrawPublicStatus';
+import { getERC20Token } from '@hinkal/erc20-registry';
+import {
+  createDepositAndWithdrawOrder,
+  getDepositAndWithdrawFeeStructure,
+  prepareDepositAndWithdrawTx,
+} from '../utils/depositAndWithdrawHelpers';
+import { getDepositAndWithdrawOrderStatus } from '../utils/getDepositAndWithdrawOrderStatus';
+import { INVALID_AMOUNTS_ERROR, isPositiveAmountList } from '../utils/transactionHelpers';
+import { invalidAddressMessage } from '../utils/queryGuards';
 
 const router = Router();
 
 router.post(
   '/private-send',
   verifyDepositAndWithdrawSignatureMiddleware,
+  partnerKeyMiddleware,
   async (
     req: Request<object, DepositAndWithdrawResponse, DepositAndWithdrawRequest>,
     res: Response<DepositAndWithdrawResponse>,
   ) => {
-    const { address, chainId, tokenAddress, recipients, feeToken, txCompletionTime } =
-      req.body as DepositAndWithdrawRequest;
+    const { chainId, tokenAddress, recipients, txCompletionTime, ref } = req.body as DepositAndWithdrawRequest;
+    const address = res.locals.address as string;
 
-    if (!address || !chainId || !tokenAddress || !recipients?.length) {
+    if (!chainId || !tokenAddress || !recipients?.length) {
       res.status(400).json({
         success: false,
-        error: 'Missing required fields: address, chainId, tokenAddress, recipients',
+        error: 'Missing required fields: chainId, tokenAddress, recipients',
       });
+      return;
+    }
+
+    if (!Array.isArray(recipients) || !isPositiveAmountList(recipients.map((r) => r?.amount))) {
+      res.status(400).json({ success: false, error: INVALID_AMOUNTS_ERROR });
+      return;
+    }
+
+    const resolvedRef = resolveRefVariableRate(res, ref, ENCLAVE_TRANSACT_VARIABLE_RATE);
+    if (!resolvedRef) return;
+    const { trackedRef, variableRate } = resolvedRef;
+
+    if (recipients.some((r) => !isValidAddressForChain(chainId, r?.address))) {
+      res.status(400).json({ success: false, error: invalidAddressMessage('recipientAddress', chainId) });
       return;
     }
 
@@ -53,94 +70,39 @@ router.post(
       const recipientAmounts = recipients.map((r) => BigInt(r.amount));
       const totalRecipientAmount = recipientAmounts.reduce((sum, a) => sum + a, 0n);
       const orderId = crypto.randomUUID();
-      const hinkal = await hinkalInitializerService.initalizeHinkalForAddress(address, chainId);
 
-      const feeStructure = await getFeeStructure(
+      const feeStructurePromise = getDepositAndWithdrawFeeStructure(chainId, token, recipients, variableRate);
+      feeStructurePromise.catch(() => undefined);
+
+      const { serializedTx, txData, utxoAmounts } = await hinkalInitializerService.withHinkalForAddress(
+        address,
         chainId,
-        feeToken ?? token.erc20TokenAddress,
-        [token.erc20TokenAddress],
-        ExternalActionId.Transact,
-        [],
-        PAY_SEND_VARIABLE_RATE,
-        isSolanaLike(chainId)
-          ? { mintTo: token.erc20TokenAddress, recipient: recipients[0].address, nullifierCount: recipients.length }
-          : undefined,
+        async (hinkal) => {
+          const feeStructure = await feeStructurePromise;
+          return prepareDepositAndWithdrawTx(hinkal, chainId, token, recipientAmounts, feeStructure, orderId);
+        },
       );
 
-      let serializedTx: string;
-      let utxoAmounts: bigint[];
+      const feeStructure = await feeStructurePromise;
 
-      if (isSolanaLike(chainId)) {
-        const result = await hinkalPalSolanaDepositPrepare(
-          hinkal,
-          chainId,
-          token,
-          recipientAmounts,
-          feeStructure,
+      const attribution = getRequestAttribution(res, trackedRef);
+
+      res.status(200).json(
+        await createDepositAndWithdrawOrder({
           orderId,
-        );
-        serializedTx = Buffer.from(result.unsignedTx.serialize()).toString('base64');
-        utxoAmounts = result.utxoAmounts;
-      } else if (isTronLike(chainId)) {
-        const result = await hinkalPalTronDepositPrepare(
-          hinkal,
           chainId,
+          address,
           token,
-          recipientAmounts,
+          recipients,
+          totalRecipientAmount,
+          utxoAmounts,
           feeStructure,
-          orderId,
-        );
-        serializedTx = Buffer.from(JSON.stringify(result.unsignedTx)).toString('base64');
-        utxoAmounts = result.utxoAmounts;
-      } else {
-        const result = await hinkalPalEvmDepositPrepare(
-          hinkal,
-          chainId,
-          token,
-          recipientAmounts,
-          feeStructure,
-          orderId,
-        );
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const txData = { ...(result.unsignedTx as any) };
-        delete txData.from;
-        const evmTx = ethers.Transaction.from(txData);
-        serializedTx = Buffer.from(evmTx.unsignedSerialized.slice(2), 'hex').toString('base64');
-        utxoAmounts = result.utxoAmounts;
-      }
-
-      const totalAmount = utxoAmounts.reduce((sum, a) => sum + a, 0n);
-      const fee = totalAmount - totalRecipientAmount;
-
-      const sealed = await sealDocument({
-        orderId,
-        chainId,
-        senderAddress: address,
-        recipients,
-        tokenAddress: token.erc20TokenAddress,
-        feeToken: feeStructure.feeToken,
-        flatFee: feeStructure.flatFee.toString(),
-        variableRate: feeStructure.variableRate.toString(),
-        utxoAmounts: utxoAmounts.map((a) => a.toString()),
-        ...(txCompletionTime !== undefined && { txCompletionTime }),
-        status: DepositAndWithdrawOrderStatus.AwaitingDeposit,
-        preparedAt: new Date(),
-      });
-      await DepositAndWithdrawOrderModel.create(sealed);
-
-      const approvalAddress = isSolanaLike(chainId)
-        ? null
-        : (networkRegistry[chainId].contractData.depositOnChainUtxosExternalActionAddress ?? null);
-
-      res.status(200).json({
-        success: true,
-        orderId,
-        approvalAddress,
-        serializedTx,
-        amountIn: totalAmount.toString(),
-        amountOut: totalRecipientAmount.toString(),
-        fee: fee.toString(),
-      });
+          serializedTx,
+          txData,
+          attribution,
+          txCompletionTime,
+        }),
+      );
     } catch (err) {
       Logger.error('[private-send] error:', err);
       res.status(500).json({ success: false, error: getErrorMessage(err) });
@@ -148,28 +110,6 @@ router.post(
   },
 );
 
-router.get('/private-send/:orderId', async (req: Request, res: Response) => {
-  try {
-    const { orderId } = req.params as { orderId: string };
-    const order = await enclaveDepositDispatcherService.getOrder(orderId);
-
-    if (!order) {
-      res.status(404).json({ success: false, error: `Order ${orderId} not found` });
-      return;
-    }
-
-    const scheduledTransactions = order.scheduleId
-      ? await resolveDepositAndWithdrawScheduleStatus(order.scheduleId)
-      : null;
-
-    res.status(200).json({
-      success: true,
-      status: resolveDepositAndWithdrawPublicStatus(order.status),
-      ...(scheduledTransactions && { scheduledTransactions }),
-    });
-  } catch (err) {
-    res.status(500).json({ success: false, error: getErrorMessage(err) });
-  }
-});
+router.get('/private-send/:orderId', verifyReadOnlySignatureMiddleware, getDepositAndWithdrawOrderStatus(false));
 
 export default router;

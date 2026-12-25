@@ -1,19 +1,25 @@
 import {
   ENCLAVE_API_URL,
+  ENCLAVE_TRANSACT_VARIABLE_RATE,
   ExternalActionId,
-  HINKAL_PRIVATE_SEND_VARIABLE_RATE,
   httpClient,
+  RecipientInfoResponse,
+  sessionQueryParams,
+  TxHashResponse,
   waitForTransactionConfirmation,
 } from '@hinkal/common';
-import { buildSolanaTransferAuthFields, createEnclaveSolanaSession } from '../../utils/enclaveSolanaAuthHelper';
+import {
+  buildAuthPostSolana,
+  buildSolanaTransferAuthFields,
+  createEnclaveSolanaSession,
+} from '../../utils/enclaveSolanaAuthHelper';
 import { depositUsdcToPrivate } from '../../utils/solanaIntegrationHelpers';
-import { toEnclaveAuthQueryParams } from '../../utils/enclaveAuthHelper';
-import { fetchFeeStructure } from '../../utils/fetchFeeStructureSolana';
+import { requestSignatureGetHeader } from '../../utils/enclaveAuthHelper';
+import { fetchFee } from '../../utils/fetchFeeSolana';
 import { getPrivateBalanceForToken } from '../../utils/getPrivateBalanceSolana';
 import { SOLANA_MAINNET_USDC_ADDRESS } from '../../utils/solanaTestConstants';
 import { getEnclaveSolanaTestWallet, type SolanaTestWallet } from '../../utils/solanaTestWallet';
 import { solanaRelayFee } from '../../utils/solanaFeeHelpers';
-import { RecipientInfoResponse, TxHashResponse } from '../../../types';
 
 const TRANSFER_AMOUNT = BigInt('10000'); // 0.01 USDC
 
@@ -29,22 +35,25 @@ describe('transfer route (Solana mainnet)', () => {
   it('returns tx hash after transferring USDC to a private recipient', async () => {
     const authFields = await createEnclaveSolanaSession(wallet);
 
-    const feeStructure = await fetchFeeStructure(
+    const feeAmount = await fetchFee(
       wallet,
       SOLANA_MAINNET_USDC_ADDRESS,
       [SOLANA_MAINNET_USDC_ADDRESS],
       ExternalActionId.Transact,
       authFields,
-      HINKAL_PRIVATE_SEND_VARIABLE_RATE,
+      ENCLAVE_TRANSACT_VARIABLE_RATE,
       [TRANSFER_AMOUNT],
     );
 
-    const totalRelayFee = solanaRelayFee(feeStructure.flatFee, feeStructure.variableRate, TRANSFER_AMOUNT);
+    const totalRelayFee = solanaRelayFee(feeAmount, ENCLAVE_TRANSACT_VARIABLE_RATE.toString(), TRANSFER_AMOUNT);
     const depositAmount = TRANSFER_AMOUNT + totalRelayFee;
-    await depositUsdcToPrivate(wallet, depositAmount, SOLANA_MAINNET_USDC_ADDRESS, true);
+    await depositUsdcToPrivate(wallet, depositAmount, authFields, SOLANA_MAINNET_USDC_ADDRESS, true);
 
+    const recipientParams = new URLSearchParams(sessionQueryParams(authFields, wallet.chainId));
+    const recipientQueryString = recipientParams.toString();
     const { recipientInfo } = await httpClient.get<Extract<RecipientInfoResponse, { success: true }>>(
-      `${ENCLAVE_API_URL}/recipient-info?${new URLSearchParams(toEnclaveAuthQueryParams(authFields, wallet.address, wallet.chainId))}`,
+      `${ENCLAVE_API_URL}/recipient-info?${recipientQueryString}`,
+      { headers: requestSignatureGetHeader(authFields, '/recipient-info', recipientQueryString) },
     );
     expect(recipientInfo).toBeTruthy();
 
@@ -54,21 +63,22 @@ describe('transfer route (Solana mainnet)', () => {
       authFields,
     );
 
-    const txData = {
+    const txParams = {
       chainId: wallet.chainId,
       tokenAddresses: [SOLANA_MAINNET_USDC_ADDRESS],
       amounts: [TRANSFER_AMOUNT.toString()],
       recipientAddress: recipientInfo,
+      feeAmount,
     };
+    const { body, headers } = buildAuthPostSolana(authFields, wallet.chainId, '/transfer', txParams, () =>
+      buildSolanaTransferAuthFields(authFields, wallet, txParams),
+    );
 
-    const transferAuthFields = buildSolanaTransferAuthFields(wallet, txData);
-
-    const response = await httpClient.post<TxHashResponse>(`${ENCLAVE_API_URL}/transfer`, {
-      ...transferAuthFields,
-      address: wallet.address,
-      ...txData,
-      feeStructure,
-    });
+    const response = await httpClient.post<TxHashResponse>(
+      `${ENCLAVE_API_URL}/transfer`,
+      body,
+      headers ? { headers } : undefined,
+    );
 
     const { txHash } = response as Extract<TxHashResponse, { success: true }>;
 

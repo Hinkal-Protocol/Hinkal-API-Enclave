@@ -26,14 +26,17 @@ export const sendEvmTransaction = async (
   provider: ethers.JsonRpcProvider,
   tx: ethers.TransactionRequest,
 ): Promise<string> => {
-  const [nonce, feeData, network] = await Promise.all([
-    provider.getTransactionCount(await signer.getAddress(), 'pending'),
+  const [from, feeData, network] = await Promise.all([
+    signer.getAddress(),
     provider.getFeeData(),
     provider.getNetwork(),
   ]);
 
+  const nonce = await provider.getTransactionCount(from, 'pending');
+
   const populated: ethers.TransactionRequest = {
     ...tx,
+    from,
     nonce,
     chainId: network.chainId,
     maxFeePerGas: feeData.maxFeePerGas ?? undefined,
@@ -47,6 +50,13 @@ export const sendEvmTransaction = async (
   const response = await signer.sendTransaction(populated);
   return response.hash;
 };
+
+export const readErc20Allowance = async (
+  provider: ethers.JsonRpcProvider,
+  tokenAddress: string,
+  owner: string,
+  spender: string,
+): Promise<bigint> => new ethers.Contract(tokenAddress, ERC20ABI, provider)['allowance'](owner, spender);
 
 export const encodeApproveCalldata = (spender: string, amount: bigint): string =>
   new ethers.Interface(ERC20ABI).encodeFunctionData('approve', [spender, amount]);

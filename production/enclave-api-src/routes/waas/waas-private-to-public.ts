@@ -1,16 +1,14 @@
 import { Request, Response, Router } from 'express';
-import { isSolanaLike } from '@hinkal/common/constants/chains.constants';
-import { HINKAL_PRIVATE_SEND_VARIABLE_RATE } from '@hinkal/common/constants/protocol.constants';
-import { getFeeStructure } from '@hinkal/common/functions/pre-transaction/getFeeStructure';
+import { ENCLAVE_TRANSACT_VARIABLE_RATE } from '@hinkal/common/constants/protocol.constants';
 import { getAmountInWei } from '@hinkal/common/functions/web3/etherFunctions';
-import { calculateSolanaNullifierCount } from '@hinkal/common/functions/pre-transaction/calculateSolanaNullifierCount';
-import { AdminTransactionType } from '@hinkal/common/types/admin.types';
-import { ExternalActionId } from '@hinkal/common/types/external-action.types';
+import { toTxHash } from '@hinkal/common/functions/utils/tx-confirmation.utils';
 import { parseChainId, resolveToken } from '../../utils/transactionHelpers';
 import { sendError } from '../../utils/routeError';
-import { ensureRecipientInfoPoolForApi } from '../../utils/ensureRecipientInfoPoolForApi';
+import { ensureRecipientInfoPoolForApiInBackground } from '../../utils/ensureRecipientInfoPoolForApi';
 import { hinkalInitializerService } from '../../services/hinkalInitializerService';
 import { xStampMiddleware } from '../../middleware';
+import { assertAddressForChain, requireActionPermission, resolveTargetUser } from '../../utils';
+import { WaasPolicyAction } from '../../constants/policyActions';
 
 const router = Router();
 
@@ -36,52 +34,39 @@ router.post('/waas/private-to-public', xStampMiddleware, async (req: Request, re
 
   try {
     const signerPublicKey = res.locals.signerPublicKey as string;
+    const signer = await resolveTargetUser(organizationId, userId, signerPublicKey);
+    requireActionPermission(signer, WaasPolicyAction.SIGN_TRANSACTION);
+
     const parsedChainId = parseChainId(chainId);
+    assertAddressForChain(to, 'to', parsedChainId);
     const token = resolveToken(tokenAddress, parsedChainId);
-    const hinkal = await hinkalInitializerService.initHinkalForOrganization(
+
+    const amountWei = getAmountInWei(token, String(amount));
+
+    const tx = await hinkalInitializerService.withShieldedSpendForOrganization(
       organizationId,
       userId,
       signerPublicKey,
       fromAddress,
       parsedChainId,
+      (hinkal) =>
+        hinkal.withdraw(
+          [token],
+          [-amountWei],
+          String(to),
+          Boolean(isRelayerOff),
+          token.erc20TokenAddress,
+          undefined,
+          ENCLAVE_TRANSACT_VARIABLE_RATE,
+        ),
+      (result) => [toTxHash(result)],
     );
 
-    const amountWei = getAmountInWei(token, String(amount));
-
-    let feeStructureOverride;
-    if (isSolanaLike(parsedChainId)) {
-      const nullifierCount = await calculateSolanaNullifierCount(
-        hinkal,
-        parsedChainId,
-        [token.erc20TokenAddress],
-        [-amountWei],
-      );
-      feeStructureOverride = await getFeeStructure(
-        parsedChainId,
-        token.erc20TokenAddress,
-        [token.erc20TokenAddress],
-        ExternalActionId.Transact,
-        [],
-        HINKAL_PRIVATE_SEND_VARIABLE_RATE,
-        { mintTo: token.erc20TokenAddress, recipient: String(to), nullifierCount },
-      );
-    }
-
-    const tx = await hinkal.withdraw(
-      [token],
-      [-amountWei],
-      String(to),
-      Boolean(isRelayerOff),
-      token.erc20TokenAddress,
-      feeStructureOverride,
-      AdminTransactionType.PayPrivateToPublicSend,
-    );
-
-    ensureRecipientInfoPoolForApi(organizationId, userId, fromAddress, signerPublicKey, parsedChainId);
+    ensureRecipientInfoPoolForApiInBackground(organizationId, userId, fromAddress, signerPublicKey, parsedChainId);
 
     res.status(200).send({
       status: 'success',
-      data: { txHash: typeof tx === 'string' ? tx : tx.hash },
+      data: { txHash: toTxHash(tx) },
     });
   } catch (err) {
     sendError(res, err);

@@ -26,7 +26,7 @@ describe('deposit route', () => {
   jest.setTimeout(300_000);
 
   it('returns tx calldata, approves, broadcasts, and decreases public USDC balance by deposit amount', async () => {
-    const authFields = await createEnclaveSession(wallet, CHAIN_ID);
+    const authFields = await createEnclaveSession(wallet);
     const balanceBefore: bigint = await getUsdcBalance();
     const privateBalanceBefore = await getPrivateBalanceForToken(
       wallet,
@@ -35,7 +35,7 @@ describe('deposit route', () => {
       authFields,
     );
 
-    await depositUsdcToPrivate(wallet, CHAIN_ID, DEPOSIT_AMOUNT);
+    await depositUsdcToPrivate(wallet, CHAIN_ID, DEPOSIT_AMOUNT, authFields);
 
     const balanceAfter: bigint = await getUsdcBalance();
     expect(balanceBefore - balanceAfter).toBeGreaterThanOrEqual(DEPOSIT_AMOUNT);

@@ -26,7 +26,7 @@ describe('proofless-deposit route', () => {
   jest.setTimeout(300_000);
 
   it('returns tx calldata, approves, broadcasts, and moves USDC from public to private balance', async () => {
-    const authFields = await createEnclaveSession(wallet, CHAIN_ID);
+    const authFields = await createEnclaveSession(wallet);
     const balanceBefore: bigint = await getUsdcBalance();
     const privateBalanceBefore = await getPrivateBalanceForToken(
       wallet,
@@ -35,7 +35,7 @@ describe('proofless-deposit route', () => {
       authFields,
     );
 
-    await depositUsdcToPrivate(wallet, CHAIN_ID, DEPOSIT_AMOUNT, ARC_TESTNET_USDC_ADDRESS, true);
+    await depositUsdcToPrivate(wallet, CHAIN_ID, DEPOSIT_AMOUNT, authFields, ARC_TESTNET_USDC_ADDRESS, true);
 
     const balanceAfter: bigint = await getUsdcBalance();
     expect(balanceBefore - balanceAfter).toBeGreaterThanOrEqual(DEPOSIT_AMOUNT);

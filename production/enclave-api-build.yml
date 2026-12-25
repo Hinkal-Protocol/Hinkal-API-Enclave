@@ -1,0 +1,90 @@
+name: Build enclave-api
+on:
+  workflow_call:
+    outputs:
+      deployment_mode:
+        value: ${{ jobs.build.outputs.deployment_mode }}
+      digest:
+        value: ${{ jobs.build.outputs.digest }}
+      changed:
+        value: ${{ jobs.build.outputs.changed }}
+jobs:
+  build:
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    outputs:
+      deployment_mode: ${{ steps.names.outputs.deployment-mode }}
+      digest: ${{ steps.build.outputs.digest }}
+      changed: ${{ steps.check.outputs.changed }}
+    env:
+      TAG: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Load release names
+        id: names
+        uses: ./.github/actions/enclave-api-env
+
+      - name: Detect enclave-api changes
+        id: check
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if git fetch --no-tags --depth=1 origin "$BEFORE" && \
+             git diff --quiet "$BEFORE" HEAD -- \
+               apps/enclave-api libs/shared/{common,backend-common,erc20-registry} \
+               'docker/enclave-api*' terraform/gcp-enclave-api/deploy \
+               .github/workflows/enclaveApiGcp.yaml '.github/workflows/enclave-api-*.yml' .github/actions/enclave-api-env \
+               .dockerignore .yarnrc.yml package.json yarn.lock nx.json tsconfig.base.json; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Free disk space for the monorepo build
+        if: steps.check.outputs.changed == 'true'
+        run: sudo rm -rf /usr/local/lib/android
+
+      - name: Set up Docker Buildx
+        if: steps.check.outputs.changed == 'true'
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          cleanup: false
+
+      - name: Authenticate to GCP
+        if: steps.check.outputs.changed == 'true'
+        id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          token_format: access_token
+          create_credentials_file: false
+          workload_identity_provider: ${{ env.WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ env.BUILD_SERVICE_ACCOUNT }}
+
+      - name: Login to Artifact Registry
+        if: steps.check.outputs.changed == 'true'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: oauth2accesstoken
+          password: ${{ steps.auth.outputs.access_token }}
+
+      - name: Build and push enclave-api
+        if: steps.check.outputs.changed == 'true'
+        id: build
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
+        with:
+          context: .
+          file: docker/enclave-api.dockerfile
+          push: true
+          tags: ${{ env.IMAGE_REPOSITORY }}:${{ env.TAG }}
+          cache-from: type=registry,ref=${{ env.BUILD_CACHE }}
+          cache-to: type=registry,ref=${{ env.BUILD_CACHE }},mode=max
+          build-args: |
+            DEPLOYMENT_MODE=${{ env.DEPLOYMENT_MODE }}
+            GCP_PROJECT_ID=${{ env.GCP_PROJECT }}
+            GCP_REGION=${{ env.GCP_REGION }}
+            WIF_AUDIENCE=${{ env.ENCLAVE_WIF_AUDIENCE }}

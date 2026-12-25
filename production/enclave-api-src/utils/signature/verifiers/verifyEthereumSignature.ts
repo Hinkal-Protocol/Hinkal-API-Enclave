@@ -2,6 +2,7 @@ import { hashMessage, verifyMessage } from 'ethers';
 import { verifyEip6492Digest } from '../eip6492';
 import { verifyEip1271Digest } from '../eip1271';
 import { caseInsensitiveEqual } from '@hinkal/common';
+import { isEvmHexAddress } from '../evmAddress';
 
 export const verifyEthereumSignature = async (
   signature: string,
@@ -9,6 +10,8 @@ export const verifyEthereumSignature = async (
   message: string,
   chainId: number,
 ): Promise<boolean> => {
+  if (!isEvmHexAddress(expectedAddress)) return false;
+
   try {
     const recovered = verifyMessage(message, signature);
     if (caseInsensitiveEqual(recovered, expectedAddress)) return true;

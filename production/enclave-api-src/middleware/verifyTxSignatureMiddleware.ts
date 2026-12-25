@@ -1,13 +1,17 @@
-import { isSolanaLike } from '@hinkal/common';
+import { EnclaveSessionAuthMode, HEADER_REQUEST_SIGNATURE, isSolanaLike } from '@hinkal/common';
 import { NextFunction, Request, Response } from 'express';
-import { EnclaveSessionAccess } from '../constants';
 import { verifySignature, verifyTypedDataSignature } from '../utils';
 import {
   buildDepositAndWithdrawTypedData,
   buildDepositForOtherTypedData,
   buildDepositTypedData,
+  buildPrivateSendBridgeTypedData,
   buildProoflessDepositTypedData,
+  buildReceiveVaultRecoverTypedData,
+  buildRecoverStuckBalanceTypedData,
+  buildRecoverStuckBridgeBalanceTypedData,
   buildSwapTypedData,
+  buildTransferAddressTypedData,
   buildTransferTypedData,
   buildWithdrawStuckUtxosTypedData,
   buildWithdrawTypedData,
@@ -15,37 +19,49 @@ import {
 import {
   buildSolanaDepositForOtherMessage,
   buildSolanaDepositMessage,
+  buildSolanaPrivateSendBridgeMessage,
   buildSolanaPrivateSendMessage,
   buildSolanaProoflessDepositMessage,
+  buildSolanaReceiveVaultRecoverMessage,
+  buildSolanaRecoverStuckBalanceMessage,
+  buildSolanaRecoverStuckBridgeBalanceMessage,
   buildSolanaSwapMessage,
+  buildSolanaTransferAddressMessage,
   buildSolanaTransferMessage,
   buildSolanaWithdrawMessage,
   buildSolanaWithdrawStuckUtxosMessage,
 } from '../utils/enclaveSolanaMessage';
 import {
   parseDepositAndWithdrawAuthBody,
+  parsePrivateSendBridgeAuthBody,
+  parseReceiveVaultRecoverAuthBody,
+  parseRecoverStuckBalanceAuthBody,
   parseTokenDepositAuthBody,
   parseTokenDepositForOtherAuthBody,
   parseTokenSwapAuthBody,
   parseTokenTransferAuthBody,
+  parseTokenWithdrawAuthBody,
+  parseTransferAddressAuthBody,
   parseWithdrawStuckUtxosAuthBody,
 } from '../utils/enclaveTypedDataAuthBody';
-import { getEnclaveNonceSession } from '../models/EnclaveNonceSchema';
-import {
-  isActiveWriteSessionForRequest,
-  parseSignatureRequest,
-  registerTxNonceOrRespond,
-  verifyEnclaveSessionSignature,
-} from './signatureMiddlewareUtils';
+import { consumeRequestNonceOrRespond, parseSignatureRequest } from './signatureMiddlewareUtils';
+import { verifySignatureMiddleware } from './verifySignatureMiddleware';
+import { isTransferAddressRequest } from '../services/receiveVaultBinding';
+import { verifyRequestSignatureSession } from '../utils/requestSignatureUtils';
+import { getSignedRequestFields, isTimestampWithinFreshnessWindow } from '../utils/requestBinding';
+import { getEnclaveSession, isEnclaveSessionActive } from '../models/EnclaveSessionSchema';
 import { EnclaveTypedDataPayload, ParsedSignatureRequest, ParseResult } from '../types';
 
 const verifyRequestSignature = async (
   body: Record<string, unknown>,
   request: ParsedSignatureRequest,
+  address: string,
   buildTypedData: (body: Record<string, unknown>) => ParseResult<EnclaveTypedDataPayload>,
   buildSolanaMessage?: (body: Record<string, unknown>) => ParseResult<string>,
 ): Promise<ParseResult<boolean>> => {
-  const { signature, address, chainId } = request;
+  const { signature, chainId } = request;
+
+  if (chainId === undefined) return { ok: false, error: 'Missing chainId' };
 
   if (isSolanaLike(chainId) && buildSolanaMessage) {
     const messageResult = buildSolanaMessage(body);
@@ -64,48 +80,59 @@ const verifyRequestSignature = async (
   return { ok: true, value: isValid };
 };
 
-const tryVerifyWriteSessionSignature = async (res: Response, request: ParsedSignatureRequest): Promise<boolean> => {
-  const session = await getEnclaveNonceSession(request.nonce);
-  if (!session || !isActiveWriteSessionForRequest(session, request)) {
-    return false;
-  }
-
-  const isValid = await verifyEnclaveSessionSignature(request, EnclaveSessionAccess.Write);
-  if (!isValid) {
-    res.status(401).json({ error: 'Invalid signature' });
-    return true;
-  }
-
-  return true;
-};
-
 export const createVerifyTypedDataSignatureMiddleware = (
   buildTypedData: (body: Record<string, unknown>) => ParseResult<EnclaveTypedDataPayload>,
   buildSolanaMessage?: (body: Record<string, unknown>) => ParseResult<string>,
 ) => {
   return async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const body = { ...req.query, ...req.body } as Record<string, unknown>;
+      if (req.headers[HEADER_REQUEST_SIGNATURE]) {
+        const payload = (req as Request & { rawBody?: string }).rawBody ?? '';
+        const session = await verifyRequestSignatureSession(req, res, true, payload);
+        if (!session) return;
+
+        if (!(await consumeRequestNonceOrRespond(req, res))) return;
+
+        res.locals.address = session.address;
+        next();
+        return;
+      }
+
+      const body = getSignedRequestFields(req);
       const parsed = parseSignatureRequest(body);
       if (parsed.ok === false) {
         res.status(400).json({ error: parsed.error });
         return;
       }
 
-      const request = parsed.value;
+      const parsedRequest = parsed.value;
+      const { sessionId } = parsedRequest;
 
-      const usedWriteSession = await tryVerifyWriteSessionSignature(res, request);
-      if (usedWriteSession) {
-        if (res.headersSent) {
-          return;
-        }
-        next();
+      if (!isTimestampWithinFreshnessWindow(parsedRequest.timestamp)) {
+        res.status(401).json({ error: 'Request timestamp expired' });
+        return;
+      }
+
+      const session = await getEnclaveSession(sessionId);
+      if (!session) {
+        res.status(401).json({ error: 'Session not found. Create a session first via POST /create-session' });
+        return;
+      }
+
+      if (!isEnclaveSessionActive(session)) {
+        res.status(401).json({ error: 'Session expired' });
+        return;
+      }
+
+      if (session.authMode !== EnclaveSessionAuthMode.EIP712) {
+        res.status(403).json({ error: 'Typed data transaction authorization requires eip712 auth mode' });
         return;
       }
 
       const signatureVerificationResult = await verifyRequestSignature(
         body,
-        request,
+        parsedRequest,
+        session.address,
         buildTypedData,
         buildSolanaMessage,
       );
@@ -119,11 +146,9 @@ export const createVerifyTypedDataSignatureMiddleware = (
         return;
       }
 
-      const isNonceValid = await registerTxNonceOrRespond(request.nonce, res);
-      if (!isNonceValid) {
-        return;
-      }
+      if (!(await consumeRequestNonceOrRespond(req, res))) return;
 
+      res.locals.address = session.address;
       next();
     } catch {
       res.status(401).json({ error: 'Signature verification failed' });
@@ -168,7 +193,7 @@ export const verifyDepositForOtherSignatureMiddleware = createVerifyEnclaveTxMid
 );
 
 export const verifyWithdrawSignatureMiddleware = createVerifyEnclaveTxMiddleware(
-  parseTokenTransferAuthBody,
+  parseTokenWithdrawAuthBody,
   buildWithdrawTypedData,
   buildSolanaWithdrawMessage,
 );
@@ -191,8 +216,45 @@ export const verifyDepositAndWithdrawSignatureMiddleware = createVerifyEnclaveTx
   buildSolanaPrivateSendMessage,
 );
 
+export const verifyPrivateSendBridgeSignatureMiddleware = createVerifyEnclaveTxMiddleware(
+  parsePrivateSendBridgeAuthBody,
+  buildPrivateSendBridgeTypedData,
+  buildSolanaPrivateSendBridgeMessage,
+);
+
 export const verifyWithdrawStuckUtxosSignatureMiddleware = createVerifyEnclaveTxMiddleware(
   parseWithdrawStuckUtxosAuthBody,
   buildWithdrawStuckUtxosTypedData,
   buildSolanaWithdrawStuckUtxosMessage,
 );
+
+export const verifyRecoverStuckBridgeBalanceSignatureMiddleware = createVerifyEnclaveTxMiddleware(
+  parseWithdrawStuckUtxosAuthBody,
+  buildRecoverStuckBridgeBalanceTypedData,
+  buildSolanaRecoverStuckBridgeBalanceMessage,
+);
+
+export const verifyRecoverStuckBalanceSignatureMiddleware = createVerifyEnclaveTxMiddleware(
+  parseRecoverStuckBalanceAuthBody,
+  buildRecoverStuckBalanceTypedData,
+  buildSolanaRecoverStuckBalanceMessage,
+);
+
+export const verifyReceiveVaultRecoverSignatureMiddleware = createVerifyEnclaveTxMiddleware(
+  parseReceiveVaultRecoverAuthBody,
+  buildReceiveVaultRecoverTypedData,
+  buildSolanaReceiveVaultRecoverMessage,
+);
+
+const verifyTransferAddressSignatureMiddleware = createVerifyEnclaveTxMiddleware(
+  parseTransferAddressAuthBody,
+  buildTransferAddressTypedData,
+  buildSolanaTransferAddressMessage,
+);
+
+export const verifyReceiveAddressSignatureMiddleware = (req: Request, res: Response, next: NextFunction) =>
+  (isTransferAddressRequest(req.body) ? verifyTransferAddressSignatureMiddleware : verifySignatureMiddleware)(
+    req,
+    res,
+    next,
+  );

@@ -1,0 +1,48 @@
+name: enclave-api release names
+description: Exports the GCP project, registry, key and service account names used by the enclave-api release jobs
+outputs:
+  deployment-mode:
+    description: staging or production
+    value: ${{ steps.names.outputs.deployment-mode }}
+runs:
+  using: composite
+  steps:
+    - name: Export release names
+      id: names
+      shell: bash
+      env:
+        REF_NAME: ${{ github.ref_name }}
+      run: |
+        app=enclave-api
+        project=henclave-project
+        project_number=737134066291
+        region=us-central1
+        production_ref=production-api-v1
+
+        mode=staging
+        short=staging
+        if [ "$REF_NAME" = "$production_ref" ]; then
+          mode=production
+          short=prod
+        fi
+        registry=$region-docker.pkg.dev
+        release_repo=$registry/$project/$app-$mode
+        accounts=$project.iam.gserviceaccount.com
+
+        echo "deployment-mode=$mode" >> "$GITHUB_OUTPUT"
+        cat >> "$GITHUB_ENV" <<EOF
+        DEPLOYMENT_MODE=$mode
+        GCP_PROJECT=$project
+        GCP_REGION=$region
+        REGISTRY=$registry
+        IMAGE_REPOSITORY=$release_repo/$app
+        BUILD_CACHE=$release_repo-build-cache/$app:cache
+        SIGNATURE_REPOSITORY=$release_repo-image-signatures/$app
+        SIGNING_KEY=gcpkms://projects/$project/locations/$region/keyRings/$app-signing/cryptoKeys/$app-$mode-image-signing/cryptoKeyVersions/1
+        WORKLOAD_IDENTITY_PROVIDER=projects/$project_number/locations/global/workloadIdentityPools/$app-github/providers/github
+        BUILD_SERVICE_ACCOUNT=$app-$mode-build@$accounts
+        SIGN_SERVICE_ACCOUNT=$app-$mode-signer@$accounts
+        DEPLOY_SERVICE_ACCOUNT=$app-$mode-deploy@$accounts
+        DEPLOY_STATE_BUCKET=$project-$app-$mode-deploy-tfstate
+        ENCLAVE_WIF_AUDIENCE=//iam.googleapis.com/projects/$project_number/locations/global/workloadIdentityPools/$short-$app-pool/providers/$short-$app-cs-provider
+        EOF

@@ -1,23 +1,28 @@
+import { BalanceResponse, getErrorMessage, THROWN_ERROR_MESSAGES } from '@hinkal/common';
 import { Request, Response, Router } from 'express';
-import { getErrorMessage } from '@hinkal/common';
 import { hinkalInitializerService } from '../services/hinkalInitializerService';
-import { BalanceRequest, BalanceResponse, RefreshCacheResponse } from '../types/route.types';
-import { verifySignatureMiddleware } from '../middleware';
-import { refreshAddressCache } from '../utils/balance.utils';
+import { verifyReadOnlySignatureMiddleware } from '../middleware';
+import { getStuckUtxoBalances, sumByToken } from '../services/stuckBalances';
 
 const router = Router();
 
 router.get(
   '/balance',
-  verifySignatureMiddleware,
-  async (req: Request<object, BalanceResponse, never, BalanceRequest>, res: Response<BalanceResponse>) => {
+  verifyReadOnlySignatureMiddleware,
+  async (req: Request<object, BalanceResponse>, res: Response<BalanceResponse>) => {
     try {
-      const { address, chainId } = req.query;
-      const chainIdNum = Number(chainId);
-
-      const hinkal = await hinkalInitializerService.initalizeHinkalForAddress(address, chainIdNum);
-
-      const balances = await hinkal.getTotalBalance(chainIdNum, undefined, undefined, false, true);
+      const chainIdNum = Number(req.query.chainId);
+      const balances = await hinkalInitializerService.withHinkalForAddress(
+        res.locals.address,
+        chainIdNum,
+        async (hinkal) => {
+          const balancesByChain = await hinkal.getTotalBalances([chainIdNum], undefined, undefined, false, true);
+          const chainBalances = balancesByChain.get(chainIdNum);
+          if (!chainBalances)
+            throw new Error(`${THROWN_ERROR_MESSAGES.FAILED_TO_FETCH_BALANCES_FOR_CHAINID}: ${chainIdNum}`);
+          return chainBalances;
+        },
+      );
 
       res.status(200).json({
         success: true,
@@ -35,15 +40,13 @@ router.get(
 
 router.get(
   '/stuck-utxo-balance',
-  verifySignatureMiddleware,
-  async (req: Request<object, BalanceResponse, never, BalanceRequest>, res: Response<BalanceResponse>) => {
+  verifyReadOnlySignatureMiddleware,
+  async (req: Request<object, BalanceResponse>, res: Response<BalanceResponse>) => {
     try {
-      const { address, chainId } = req.query;
-      const chainIdNum = Number(chainId);
-
-      const hinkal = await hinkalInitializerService.initalizeHinkalForAddress(address, chainIdNum);
-
-      const balances = await hinkal.getTotalBalance(chainIdNum, undefined, undefined, false, true, true);
+      const chainIdNum = Number(req.query.chainId);
+      const balances = await hinkalInitializerService.withHinkalForAddress(res.locals.address, chainIdNum, (hinkal) =>
+        getStuckUtxoBalances(hinkal, chainIdNum),
+      );
 
       res.status(200).json({
         success: true,
@@ -59,17 +62,24 @@ router.get(
   },
 );
 
-router.post(
-  '/refresh-cache',
-  verifySignatureMiddleware,
-  async (req: Request<object, RefreshCacheResponse, BalanceRequest>, res: Response<RefreshCacheResponse>) => {
+router.get(
+  '/stuck-bridge-balance',
+  verifyReadOnlySignatureMiddleware,
+  async (req: Request<object, BalanceResponse>, res: Response<BalanceResponse>) => {
     try {
-      const { address, chainId } = req.body;
-      const chainIdNum = Number(chainId);
+      const chainIdNum = Number(req.query.chainId);
+      const balances = await hinkalInitializerService.withHinkalForAddress(res.locals.address, chainIdNum, (hinkal) =>
+        hinkal.getStuckBridgeBalances([chainIdNum]),
+      );
 
-      await refreshAddressCache(address, chainIdNum);
-
-      res.status(200).json({ success: true });
+      res.status(200).json({
+        success: true,
+        balances: Array.from(sumByToken(balances), ([tokenAddress, balance]) => ({
+          chainId: chainIdNum,
+          tokenAddress,
+          balance: balance.toString(),
+        })),
+      });
     } catch (error) {
       res.status(500).json({ success: false, error: getErrorMessage(error) });
     }

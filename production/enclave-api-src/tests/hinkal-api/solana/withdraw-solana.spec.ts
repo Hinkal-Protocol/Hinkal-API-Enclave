@@ -1,18 +1,22 @@
 import {
   ENCLAVE_API_URL,
+  ENCLAVE_TRANSACT_VARIABLE_RATE,
   ExternalActionId,
-  HINKAL_PRIVATE_SEND_VARIABLE_RATE,
   httpClient,
+  TxHashResponse,
   waitForTransactionConfirmation,
 } from '@hinkal/common';
-import { buildSolanaWithdrawAuthFields, createEnclaveSolanaSession } from '../../utils/enclaveSolanaAuthHelper';
+import {
+  buildAuthPostSolana,
+  buildSolanaWithdrawAuthFields,
+  createEnclaveSolanaSession,
+} from '../../utils/enclaveSolanaAuthHelper';
 import { depositUsdcToPrivate, getSolanaTokenBalance } from '../../utils/solanaIntegrationHelpers';
-import { fetchFeeStructure } from '../../utils/fetchFeeStructureSolana';
+import { fetchFee } from '../../utils/fetchFeeSolana';
 import { getPrivateBalanceForToken } from '../../utils/getPrivateBalanceSolana';
 import { SOLANA_MAINNET_USDC_ADDRESS } from '../../utils/solanaTestConstants';
 import { getEnclaveSolanaTestWallet, type SolanaTestWallet } from '../../utils/solanaTestWallet';
 import { solanaRelayFee } from '../../utils/solanaFeeHelpers';
-import { TxHashResponse } from '../../../types';
 
 const WITHDRAW_AMOUNT = BigInt('1000'); // 0.001 USDC
 
@@ -28,19 +32,19 @@ describe('withdraw route (Solana mainnet)', () => {
   it('returns tx hash and increases public USDC balance after withdrawing from private balance', async () => {
     const authFields = await createEnclaveSolanaSession(wallet);
 
-    const feeStructure = await fetchFeeStructure(
+    const feeAmount = await fetchFee(
       wallet,
       SOLANA_MAINNET_USDC_ADDRESS,
       [SOLANA_MAINNET_USDC_ADDRESS],
       ExternalActionId.Transact,
       authFields,
-      HINKAL_PRIVATE_SEND_VARIABLE_RATE,
+      ENCLAVE_TRANSACT_VARIABLE_RATE,
       [WITHDRAW_AMOUNT],
     );
 
-    const totalRelayFee = solanaRelayFee(feeStructure.flatFee, feeStructure.variableRate, WITHDRAW_AMOUNT);
+    const totalRelayFee = solanaRelayFee(feeAmount, ENCLAVE_TRANSACT_VARIABLE_RATE.toString(), WITHDRAW_AMOUNT);
     const depositAmount = WITHDRAW_AMOUNT + totalRelayFee;
-    await depositUsdcToPrivate(wallet, depositAmount, SOLANA_MAINNET_USDC_ADDRESS, true);
+    await depositUsdcToPrivate(wallet, depositAmount, authFields, SOLANA_MAINNET_USDC_ADDRESS, true);
 
     const balanceBeforeWithdraw = await getSolanaTokenBalance(wallet);
     const privateBalanceBeforeWithdraw = await getPrivateBalanceForToken(
@@ -49,21 +53,22 @@ describe('withdraw route (Solana mainnet)', () => {
       authFields,
     );
 
-    const txData = {
+    const txParams = {
       chainId: wallet.chainId,
       tokenAddresses: [SOLANA_MAINNET_USDC_ADDRESS],
       amounts: [WITHDRAW_AMOUNT.toString()],
       recipientAddress: wallet.address,
+      feeAmount,
     };
+    const { body, headers } = buildAuthPostSolana(authFields, wallet.chainId, '/withdraw', txParams, () =>
+      buildSolanaWithdrawAuthFields(authFields, wallet, txParams),
+    );
 
-    const withdrawAuthFields = buildSolanaWithdrawAuthFields(wallet, txData);
-
-    const response = await httpClient.post<TxHashResponse>(`${ENCLAVE_API_URL}/withdraw`, {
-      ...withdrawAuthFields,
-      address: wallet.address,
-      ...txData,
-      feeStructure,
-    });
+    const response = await httpClient.post<TxHashResponse>(
+      `${ENCLAVE_API_URL}/withdraw`,
+      body,
+      headers ? { headers } : undefined,
+    );
 
     const { txHash } = response as Extract<TxHashResponse, { success: true }>;
 

@@ -8,15 +8,94 @@ import {
 } from '@hinkal/common';
 import { userKeysService } from './userKeysService';
 import { buildVoidProviderAdapter } from '../utils/initVoidProviderAdapter';
-import { liveChainStateService } from '@hinkal/backend-common';
 import { TronProviderAdapter } from '@hinkal/common/providers/TronProviderAdapter';
 import { SolanaProviderAdapter } from '@hinkal/common/providers/SolanaProviderAdapter';
 import { EthersProviderAdapter } from '@hinkal/common/providers/EthersProviderAdapter';
 import { ethers } from 'ethers';
 import { SolanaLocalSigner, TronLocalSigner } from '../data-structures';
 import { walletSecretsService } from './walletSecretsService';
+import { isLocalCryptoMode } from '../constants';
+import { runShieldedSpend } from '../utils/shieldedSpendLock';
 
 class HinkalInitializerService {
+  private readonly quoteSignature = ethers.hexlify(ethers.randomBytes(31));
+
+  // Pricing reads only the account keys, to derive throwaway wallets, so no quote needs the partner account.
+  async withQuoteHinkal<T>(callback: (hinkal: Hinkal<unknown>) => Promise<T>): Promise<T> {
+    const hinkal = new Hinkal<unknown>({ useFileCache: true, generateProofRemotely: isLocalCryptoMode });
+    hinkal.initUserKeysWithSignature(this.quoteSignature);
+    try {
+      return await callback(hinkal);
+    } finally {
+      hinkal.destroy();
+    }
+  }
+
+  async withHinkalForAddress<T>(
+    ethereumAddress: string,
+    chainId: number,
+    callback: (hinkal: Hinkal<unknown>) => Promise<T>,
+  ): Promise<T> {
+    const hinkal = await this.initalizeHinkalForAddress(ethereumAddress, chainId);
+    try {
+      return await callback(hinkal);
+    } finally {
+      hinkal.destroy();
+    }
+  }
+
+  async withPendingHinkalForAddress<T>(
+    ethereumAddress: string,
+    chainId: number,
+    callback: (hinkal: Promise<Hinkal<unknown>>) => Promise<T>,
+  ): Promise<T> {
+    const hinkal = this.initalizeHinkalForAddress(ethereumAddress, chainId);
+    // The callback awaits it later; until then a failed init must not count as an unhandled rejection.
+    hinkal.catch(() => undefined);
+    try {
+      return await callback(hinkal);
+    } finally {
+      hinkal.then(
+        (instance) => instance.destroy(),
+        () => undefined,
+      );
+    }
+  }
+
+  async withHinkalForOrganization<T>(
+    organizationId: string,
+    userId: string,
+    signerPublicKey: string,
+    fromAddress: string,
+    chainId: number,
+    callback: (hinkal: Hinkal<unknown>) => Promise<T>,
+  ): Promise<T> {
+    const hinkal = await this.initHinkalForOrganization(organizationId, userId, signerPublicKey, fromAddress, chainId);
+    try {
+      return await callback(hinkal);
+    } finally {
+      hinkal.destroy();
+    }
+  }
+
+  async withShieldedSpendForOrganization<T>(
+    organizationId: string,
+    userId: string,
+    signerPublicKey: string,
+    fromAddress: string,
+    chainId: number,
+    callback: (hinkal: Hinkal<unknown>) => Promise<T>,
+    txHashesOf: (result: T) => string[],
+  ): Promise<T> {
+    return runShieldedSpend(
+      organizationId,
+      userId,
+      chainId,
+      () => this.withHinkalForOrganization(organizationId, userId, signerPublicKey, fromAddress, chainId, callback),
+      txHashesOf,
+    );
+  }
+
   private finalizeHinkalInit = async (
     hinkal: Hinkal<unknown>,
     wallet: unknown,
@@ -27,26 +106,32 @@ class HinkalInitializerService {
     await hinkal.initProviderAdapter(wallet, providerAdapter);
     hinkal.initUserKeysWithSignature(loginSignature);
     await hinkal.switchNetwork(networkRegistry[chainId]);
-    await liveChainStateService.prepareHinkal(chainId, hinkal);
   };
 
-  async initalizeHinkalForAddress(ethereumAddress: string, chainId: number) {
-    let userKey = await userKeysService.findByEthereumAddress(ethereumAddress);
-    if (!userKey) userKey = await userKeysService.createAndStorePrivateKey(ethereumAddress);
-    const hinkal = new Hinkal<unknown>({ useFileCache: true });
+  private async initalizeHinkalForAddress(ethereumAddress: string, chainId: number) {
+    const userKey = await userKeysService.findOrCreatePrivateKey(ethereumAddress);
+    const hinkal = new Hinkal<unknown>({
+      useFileCache: true,
+      generateProofRemotely: isLocalCryptoMode,
+      allowParallelBalanceLocalDecryption: true,
+    });
     const { wallet, providerAdapter } = buildVoidProviderAdapter(chainId, ethereumAddress);
     await this.finalizeHinkalInit(hinkal, wallet, providerAdapter, chainId, userKey);
     return hinkal;
   }
 
-  async initHinkalForOrganization(
+  private async initHinkalForOrganization(
     organizationId: string,
     userId: string,
     signerPublicKey: string,
     fromAddress: string,
     chainId: number,
   ): Promise<Hinkal<unknown>> {
-    const hinkal = new Hinkal({ useFileCache: true });
+    const hinkal = new Hinkal({
+      useFileCache: true,
+      generateProofRemotely: isLocalCryptoMode,
+      allowParallelBalanceLocalDecryption: true,
+    });
 
     const { seedHash, childWallet } = await walletSecretsService.getSeedHashAndChildWallet(
       organizationId,

@@ -1,5 +1,9 @@
-import { networkRegistry } from '@hinkal/common';
+import { addressToHexFormat, caseInsensitiveEqual, networkRegistry } from '@hinkal/common';
 import { TronWeb } from 'tronweb';
+
+// Hex is the longest accepted form (base58 is 34). Base58 decoding time grows with the square of the input length,
+// so oversized input is rejected before decoding.
+const TRON_ADDRESS_MAX_LENGTH = 42;
 
 export const verifyTronSignature = (
   signature: string,
@@ -7,10 +11,12 @@ export const verifyTronSignature = (
   message: string,
   chainId: number,
 ): boolean => {
+  if (tronAddress.length > TRON_ADDRESS_MAX_LENGTH) return false;
+
   try {
-    const tronWeb = new TronWeb({ fullHost: networkRegistry[chainId].fetchRpcUrl });
+    const tronWeb = new TronWeb({ fullHost: networkRegistry[chainId].rpcUrl });
     const recovered = tronWeb.utils.message.verifyMessage(message, signature);
-    return recovered === tronAddress;
+    return caseInsensitiveEqual(addressToHexFormat(recovered), addressToHexFormat(tronAddress));
   } catch {
     return false;
   }

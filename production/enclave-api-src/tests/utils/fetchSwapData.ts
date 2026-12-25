@@ -1,7 +1,12 @@
+import {
+  ENCLAVE_API_URL,
+  EnclaveSessionAuthFields,
+  GetSwapDataResponse,
+  httpClient,
+  sessionQueryParams,
+} from '@hinkal/common';
 import { ethers } from 'ethers';
-import { ENCLAVE_API_URL, httpClient } from '@hinkal/common';
-import type { EnclaveAuthFields } from './enclaveAuthHelper';
-import { GetSwapDataResponse } from '../../types';
+import { requestSignatureGetHeader } from './enclaveAuthHelper';
 
 export const fetchSwapData = async (
   wallet: ethers.Wallet,
@@ -9,23 +14,23 @@ export const fetchSwapData = async (
   inputTokenAddress: string,
   outputTokenAddress: string,
   amount: string,
-  authFields: EnclaveAuthFields,
+  authFields: EnclaveSessionAuthFields,
   slippagePercentage?: number,
 ): Promise<Extract<GetSwapDataResponse, { success: true }>> => {
   const params = new URLSearchParams({
-    signature: authFields.signature,
-    nonce: authFields.nonce,
-    address: wallet.address,
-    chainId: chainId.toString(),
+    ...sessionQueryParams(authFields, chainId),
     inputTokenAddress,
     outputTokenAddress,
     amount,
     ...(slippagePercentage !== undefined ? { slippagePercentage: slippagePercentage.toString() } : {}),
   });
+  const queryString = params.toString();
+  const headers = requestSignatureGetHeader(authFields, '/get-swap-data', queryString);
 
-  const response = await httpClient.get<GetSwapDataResponse>(`${ENCLAVE_API_URL}/get-swap-data?${params}`);
+  const response = await httpClient.get<GetSwapDataResponse>(`${ENCLAVE_API_URL}/get-swap-data?${queryString}`, {
+    headers,
+  });
 
   if (response.success === false) throw new Error(response.error);
-
   return response;
 };
