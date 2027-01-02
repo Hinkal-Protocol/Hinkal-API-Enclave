@@ -1,12 +1,16 @@
 # Hinkal API Enclave - Attestations
 
-This repository is published automatically on every deployment of Hinkal's enclave-api. It contains:
+This repository is published automatically on every production deployment of Hinkal's enclave-api. Everything for the currently deployed version is in the `production/` folder:
 
-- `digest.txt` — SHA256 digest of the deployed Docker image + the git commit SHA it was built from (both signed together)
-- `bundle.json` — Sigstore/cosign signature bundle proving the image was built by Hinkal's GitHub Actions
-- `enclave-api-src/` — Full TypeScript source of the enclave-api at that commit
-- `enclave-api-dist/` — Compiled JavaScript bundle (enclave-api + all shared libraries)
-- `enclaveApiGcp.yaml` — The GitHub Actions workflow used to build, sign, and deploy
+- `production/digest.txt` — SHA256 digest of the deployed Docker image + the git commit SHA it was built from (both signed together)
+- `production/bundle.json` — Sigstore/cosign signature bundle proving the image was built by Hinkal's GitHub Actions
+- `production/enclave-api-src/` — Full TypeScript source of the enclave-api at that commit
+- `production/enclave-api-dist/` — Compiled JavaScript bundle (enclave-api + all shared libraries)
+- `production/enclaveApiGcp.yaml` — The GitHub Actions workflow used to build, sign, and deploy
+
+Each production deployment is also recorded as a [release](https://github.com/Hinkal-Protocol/Hinkal-API-Enclave/releases) with that deployment's `digest.txt` and `bundle.json` attached, so earlier deployments can be verified too.
+
+The `audits/` folder holds external review reports.
 
 ---
 
@@ -18,72 +22,67 @@ You can run the enclave-api locally from the compiled bundle to inspect its beha
 
 - Node.js 20+
 - A running MongoDB instance (local or remote)
+- Your own API keys for the RPC providers the server reads chain data from: Alchemy, Helius, NodeReal and TronGrid
 
-### 1. Generate a local RSA key
+### 1. Install dependencies
 
-The enclave-api encrypts all sensitive data at rest (user mnemonics, DB seeds) using RSA-OAEP. In local mode it uses a local RSA key instead of GCP KMS.
+```bash
+cd production/enclave-api-dist
+npm install
+```
+
+Run the remaining steps from this folder.
+
+### 2. Generate a local RSA key
+
+The enclave-api encrypts sensitive data at rest (such as user mnemonics) using RSA-OAEP. In local mode it uses a local RSA key instead of GCP KMS.
 
 ```bash
 openssl genrsa -out local-rsa.pem 2048
 ```
 
-### 2. Encrypt your DB URI and HMAC seed
+### 3. Create `.env`
 
-Install dependencies first, then run the encryption helper:
-
-```bash
-cd enclave-api-dist
-npm install
-```
-
-**Encrypt DB URI:**
+This writes a `.env` file with fresh random seeds and your local RSA key. Replace the MongoDB URL and the four provider keys with your own values.
 
 ```bash
-node -e "
-const forge = require('node-forge');
-const pem = require('fs').readFileSync('../local-rsa.pem', 'utf8');
-const key = forge.pki.privateKeyFromPem(pem);
-const pub = forge.pki.setRsaPublicKey(key.n, key.e);
-const encrypted = pub.encrypt('YOUR_MONGODB_URI', 'RSA-OAEP');
-console.log('DB_URI_ENCRYPTED=' + Buffer.from(encrypted, 'binary').toString('base64'));
-"
-```
-
-**Generate and encrypt HMAC seed** (any random 32 bytes — used to sign DB documents for integrity):
-
-```bash
-node -e "
-const forge = require('node-forge');
-const pem = require('fs').readFileSync('../local-rsa.pem', 'utf8');
-const key = forge.pki.privateKeyFromPem(pem);
-const pub = forge.pki.setRsaPublicKey(key.n, key.e);
-const seed = forge.random.getBytesSync(32);
-const encrypted = pub.encrypt(seed, 'RSA-OAEP');
-console.log('ENCLAVE_HMAC_ENCRYPTED_SEED=' + Buffer.from(encrypted, 'binary').toString('base64'));
-"
-```
-
-### 3. Create `.env` in `enclave-api-dist/`
-
-```env
-# Port the server listens on
+cat > .env <<EOF
 PORT=8000
-
-# Set to "development" to use local RSA key instead of GCP KMS
 DEPLOYMENT_MODE=development
-
-# MongoDB URI encrypted with your local RSA key (output from step 2)
-DB_URI_ENCRYPTED=<base64 output from encrypt DB URI step>
-
-# Random seed encrypted with your local RSA key, used for HMAC signing of DB documents
-ENCLAVE_HMAC_ENCRYPTED_SEED=<base64 output from encrypt HMAC seed step>
-
-# Your local RSA private key in PEM format with literal \n for newlines
-LOCAL_RSA_PRIVATE_KEY_PEM="-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----"
+MONGODB_URL=mongodb://127.0.0.1:27017/enclave-api-local
+LOCAL_RSA_PRIVATE_KEY_PEM=$(base64 < local-rsa.pem | tr -d '\n')
+ENCLAVE_API_HMAC_SEED=$(openssl rand -hex 32)
+API_KEY_ACCOUNT_SEED=$(openssl rand -hex 32)
+ENCLAVE_HMAC_SEED=$(openssl rand -hex 32)
+PARTNER_INTERNAL_KEY=$(openssl rand -hex 32)
+TRANSFER_SETTLE_COMMUNICATION_KEY=$(openssl rand -hex 32)
+RELAYER_COMMUNICATION_KEY=$(openssl rand -hex 32)
+ALCHEMY_API_KEY=your-alchemy-key
+HELIUS_API_KEY=your-helius-key
+NODEREAL_API_KEY=your-nodereal-key
+TRON_GRID_API_KEY=your-trongrid-key
+EOF
 ```
+
+| Setting | What it is |
+|---------|------------|
+| `PORT` | Port the server listens on |
+| `DEPLOYMENT_MODE` | `development` makes the server use the local RSA key instead of GCP KMS |
+| `MONGODB_URL` | Connection string of your MongoDB instance |
+| `LOCAL_RSA_PRIVATE_KEY_PEM` | Your local RSA private key: either the base64 of the PEM file, or the PEM itself with literal `\n` for newlines |
+| `ENCLAVE_API_HMAC_SEED` | 64 hex characters. Used to HMAC-sign database documents for integrity |
+| `API_KEY_ACCOUNT_SEED` | 64 hex characters. Used to derive the keypairs behind API-key addresses |
+| `ENCLAVE_HMAC_SEED` | Hex string. Used to HMAC-sign recipient-info pool documents |
+| `PARTNER_INTERNAL_KEY`, `RELAYER_COMMUNICATION_KEY` | Shared keys that sign the server's calls to other Hinkal backend services |
+| `TRANSFER_SETTLE_COMMUNICATION_KEY` | Shared key that authenticates incoming transfer-settle calls |
+| `ALCHEMY_API_KEY`, `HELIUS_API_KEY`, `NODEREAL_API_KEY`, `TRON_GRID_API_KEY` | Keys for the RPC providers |
+
+Every setting above is required: the server exits at startup if one is missing.
+
+Random values work for the seeds and shared keys. With random shared keys, the local server's calls to Hinkal's other backend services are rejected. The provider keys must be real: the server only starts listening after its chain listeners have initialised, and they keep retrying while the Alchemy key is rejected.
 
 **Why is the RSA key needed?**
-The enclave-api never stores plaintext secrets. Every user's wallet mnemonic and every sensitive config value is RSA-OAEP encrypted before being written to MongoDB. In production this uses GCP KMS. Locally, `DEPLOYMENT_MODE=development` switches to the RSA key you provide here.
+The enclave-api never stores plaintext secrets. Every user's wallet mnemonic is RSA-OAEP encrypted before being written to MongoDB. In production this uses GCP KMS. Locally, `DEPLOYMENT_MODE=development` switches to the RSA key you provide here.
 
 ### 4. Start the server
 
@@ -91,13 +90,21 @@ The enclave-api never stores plaintext secrets. Every user's wallet mnemonic and
 node -r dotenv/config main.js
 ```
 
-The server starts on `http://localhost:8000`.
+The server connects to MongoDB, initialises its chain listeners, and then listens on `http://localhost:8000`. The startup message about `DATA_SERVER_SERVICE_KEY` can be ignored for a local run.
+
+Check that it is up:
+
+```bash
+curl http://localhost:8000/ping
+```
 
 ---
 
 ## Verifying the deployment
 
-Every deployment produces two files that together prove what code is running in the Hinkal enclave.
+Every production deployment produces two files that together prove what code is running in the Hinkal enclave.
+
+Run the commands in this section from the `production/` folder.
 
 ### Files
 
